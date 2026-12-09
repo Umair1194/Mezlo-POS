@@ -34,9 +34,9 @@ export function menus(db: DatabaseSync, branch: string, allItems = false) {
 
 export function bill(db: DatabaseSync, check: Row) {
   const lines = all(db,`SELECT l.*,o.created,o.source FROM order_lines l JOIN orders o ON o.id=l.order_id
-    WHERE o.check_id=? ORDER BY o.created,l.rowid`,check.id).map(item => ({...item, modifiers: JSON.parse(item.modifiers)}))
+    WHERE o.check_id=? ORDER BY o.created,l.rowid`,check.id).map((item):Row => ({...item, modifiers: JSON.parse(item.modifiers)}))
   const payments = all(db,'SELECT * FROM payments WHERE check_id=? ORDER BY created',check.id)
-    .map(p => ({...p, items: JSON.parse(p.items)}))
+    .map((p):Row => ({...p, items: JSON.parse(p.items)}))
   const refunds = all(db,'SELECT r.* FROM refunds r JOIN payments p ON p.id=r.payment_id WHERE p.check_id=? ORDER BY r.created',check.id)
   const subtotal = lines.reduce((sum,line) => sum+(line.voided?0:line.quantity*line.unit),0)
   const discount = Math.min(check.discount,subtotal)
