@@ -1,0 +1,14 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "functions": {
+    "api/index.ts": {
+      "includeFiles": "{migrations,public}/**",
+      "maxDuration": 20
+    }
+  },
+  "rewrites": [
+    {"source": "/", "destination": "/api/index?__route="},
+    {"source": "/:path*", "destination": "/api/index?__route=:path*"}
+  ]
+}

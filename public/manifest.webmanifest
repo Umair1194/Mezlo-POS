@@ -1,0 +1,10 @@
+{
+  "id": "/pos",
+  "name": "QR Table Restaurant POS",
+  "short_name": "QR Table",
+  "start_url": "/pos",
+  "display": "standalone",
+  "background_color": "#f6f5f2",
+  "theme_color": "#231e28",
+  "icons": [{"src":"/icon.png","sizes":"512x512","type":"image/png","purpose":"any"}]
+}
