@@ -1,5 +1,5 @@
-const shell = 'qr-table-shell-v2'
-const assets = ['/pos','/app.js','/style.css','/icon.png','/manifest.webmanifest']
+const shell = 'qr-table-shell-v3'
+const assets = ['/pos','/app.js','/modules.js','/style.css','/icon.png','/manifest.webmanifest']
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(shell).then(cache => cache.addAll(assets)).then(() => self.skipWaiting()))
 })

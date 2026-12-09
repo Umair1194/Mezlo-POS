@@ -1,7 +1,9 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { businessDate, ensure, id, now, transactional, token } from './store.ts'
+import { randomInt } from 'node:crypto'
+import { consumeRecipes } from './inventory.ts'
 
-type Row = Record<string, any>
+export type Row = Record<string, any>
 export type Actor = { id: string; branch: string; role: string; name: string }
 const moneyMax = 100_000_000
 const quantity = (number: unknown, min = 1, max = 99) => {
@@ -40,17 +42,18 @@ export function bill(db: DatabaseSync, check: Row) {
   const refunds = all(db,'SELECT r.* FROM refunds r JOIN payments p ON p.id=r.payment_id WHERE p.check_id=? ORDER BY r.created',check.id)
   const subtotal = lines.reduce((sum,line) => sum+(line.voided?0:line.quantity*line.unit),0)
   const discount = Math.min(check.discount,subtotal)
-  const tax = Math.floor(((subtotal-discount)*check.rate+5000)/10000)
-  const total = subtotal-discount+tax
+  const serviceFee=check.service_fee??0
+  const tax = Math.floor(((subtotal-discount+serviceFee)*check.rate+5000)/10000)
+  const total = subtotal-discount+serviceFee+tax
   const paid = payments.filter(p=>p.status==='confirmed').reduce((sum,p)=>sum+p.amount,0)
   const refunded = refunds.reduce((sum,r)=>sum+r.amount,0)
   const held = payments.filter(p=>p.status==='pending' && p.expires>now()).reduce((sum,p)=>sum+p.amount,0)
   const adjustedTotal = Math.max(0,total-refunded)
-  return {check,lines,payments,refunds,subtotal,discount,tax,total,adjustedTotal,paid,refunded,held,balance:Math.max(0,adjustedTotal-(paid-refunded))}
+  return {check,lines,payments,refunds,subtotal,discount,tax,total,serviceFee,adjustedTotal,paid,refunded,held,balance:Math.max(0,adjustedTotal-(paid-refunded))}
 }
 export function guestBill(db: DatabaseSync, check: Row) {
   const result = bill(db,check)
-  return {...result, check:{id:check.id,status:check.status,version:check.version}, payments:result.payments.map(({amount,method,status,expires})=>({amount,method,status,expires})), refunds:result.refunds.map(({amount,created})=>({amount,created}))}
+  return {...result, check:{id:check.id,status:check.status,version:check.version}, lines:result.lines.map(({id,item_id,label,quantity,unit,voided,modifiers})=>({id,item_id,label,quantity,unit,voided,modifiers})), payments:result.payments.map(({amount,method,status,expires,tip})=>({amount,method,status,expires,tip})), refunds:result.refunds.map(({amount,created})=>({amount,created}))}
 }
 const editCheck = (db: DatabaseSync, check: Row) => run(db,'UPDATE checks SET version=version+1 WHERE id=?',check.id)
 const locked = (db: DatabaseSync, check: Row) => ensure(!bill(db,check).payments.some(p=>p.status==='confirmed'||p.status==='pending'&&p.expires>now()),'This check has a confirmed or pending payment.')
@@ -71,18 +74,19 @@ export function withRetry<T>(db: DatabaseSync, scope: string, key: unknown, requ
   })
 }
 
-function startCheck(db: DatabaseSync, branch: string, table: string | null, covers: unknown) {
+export function startCheck(db: DatabaseSync, branch: string, table: string | null, covers: unknown, channel?: string) {
   const shift = activeShift(db,branch)
   if (table) {
-    ensure(get(db,'SELECT id FROM dining_tables WHERE id=? AND branch_id=?',table,branch),'Table not found.',404)
+    ensure(get(db,'SELECT id FROM dining_tables WHERE id=? AND branch_id=? AND active=1',table,branch),'Table not found.',404)
     const existing = get(db,"SELECT id FROM checks WHERE table_id=? AND status='open'",table)
     if (existing) return {checkId:existing.id}
   }
-  const kind = table?'dine-in':'takeaway'
+  const kind = table?'dine-in':channel||'takeaway'
+  const service = table?'dine-in':'takeaway'
   const rate = get(db,`SELECT rate FROM tax_profiles WHERE branch_id=? AND effective<=?
-    AND service IN (?,'all') AND method='all' ORDER BY (service=?) DESC,effective DESC LIMIT 1`,branch,businessDate(),kind,kind)?.rate ?? 0
+    AND service IN (?,'all') AND method='all' ORDER BY (service=?) DESC,effective DESC LIMIT 1`,branch,businessDate(),service,service)?.rate ?? 0
   const checkId = id()
-  const code = String(1000+Math.floor(Math.random()*9000))
+  const code = String(randomInt(1000,10000))
   run(db,'INSERT INTO checks(id,branch_id,table_id,shift_id,kind,opened,covers,code,rate) VALUES(?,?,?,?,?,?,?,?,?)',checkId,branch,table,shift.id,kind,now(),quantity(covers,1,40),code,rate)
   return {checkId}
 }
@@ -96,7 +100,7 @@ export function addOrder(db: DatabaseSync, check: Row, rows: unknown, source: st
   run(db,'INSERT INTO orders VALUES(?,?,?,?,?)',orderId,check.id,check.branch_id,source,time)
   const stations = new Set<string>()
   for (const row of rows) {
-    const item = get(db,'SELECT * FROM menu_items WHERE id=? AND branch_id=? AND published=1 AND available=1',label(row?.id),check.branch_id)
+    const item = get(db,'SELECT m.* FROM menu_items m JOIN stations s ON s.id=m.station_id WHERE m.id=? AND m.branch_id=? AND m.published=1 AND m.available=1 AND s.active=1',label(row?.id),check.branch_id)
     ensure(item,'A menu item is no longer available.')
     const modifiers: string[] = []
     let unit = Number(item.price)
@@ -108,7 +112,9 @@ export function addOrder(db: DatabaseSync, check: Row, rows: unknown, source: st
         unit += selected.delta
       }
     }
-    run(db,'INSERT INTO order_lines VALUES(?,?,?,?,?,?,?,?,?,NULL)',id(),orderId,item.station_id,item.id,item.en,quantity(row.quantity,1,24),unit,label(row.note,200),JSON.stringify(modifiers))
+    const recipe=all(db,'SELECT ingredient_id,quantity FROM recipes WHERE menu_id=?',item.id)
+    run(db,`INSERT INTO order_lines(id,order_id,station_id,item_id,label,quantity,unit,note,modifiers,recipe_snapshot)
+      VALUES(?,?,?,?,?,?,?,?,?,?)`,id(),orderId,item.station_id,item.id,item.en,quantity(row.quantity,1,24),unit,label(row.note,200),JSON.stringify(modifiers),JSON.stringify(recipe))
     stations.add(item.station_id)
   }
   for (const station of stations) run(db,"INSERT INTO tickets VALUES(?,?,?,'waiting',?)",id(),orderId,station,time)
@@ -125,6 +131,9 @@ function payment(db: DatabaseSync, check: Row, data: Row, guestGrant?: string) {
   const available = view.balance-view.held
   const method = guestGrant ? 'demo' : data.method
   ensure(['cash','terminal','demo'].includes(method),'Unsupported payment method.',400)
+  const settings=get(db,'SELECT payment_methods FROM branches WHERE id=?',check.branch_id)!
+  ensure(JSON.parse(settings.payment_methods).includes(method),'This payment method is disabled at the branch.')
+  const tip=quantity(data.tip??0,0,moneyMax)
   const mode = data.mode ?? 'custom'
   let amount = data.amount
   let items: string[] = []
@@ -149,9 +158,9 @@ function payment(db: DatabaseSync, check: Row, data: Row, guestGrant?: string) {
     const apportioned = new Map<string,number>()
     let prefix = 0
     for (const line of live) {
-      const previous = Math.floor(prefix*view.total/view.subtotal)
+      const previous = Math.floor(prefix*(view.total-view.serviceFee)/view.subtotal)
       prefix += line.unit*line.quantity
-      apportioned.set(line.id,Math.floor(prefix*view.total/view.subtotal)-previous)
+      apportioned.set(line.id,Math.floor(prefix*(view.total-view.serviceFee)/view.subtotal)-previous)
     }
     amount = items.reduce((sum,key)=>sum+apportioned.get(key)!,0)
   }
@@ -161,12 +170,12 @@ function payment(db: DatabaseSync, check: Row, data: Row, guestGrant?: string) {
   const shift = activeShift(db,check.branch_id)
   const paymentId = id()
   const time = now()
-  run(db,`INSERT INTO payments(id,check_id,shift_id,amount,method,status,expires,reference,created,confirmed,items,split_base,split_parts,split_share,initiated_by)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,paymentId,check.id,shift.id,amount,method,method==='demo'?'pending':'confirmed',method==='demo'?time+180000:null,
-    method==='terminal'?label(data.reference,80):null,time,method==='demo'?null:time,JSON.stringify(items),split?.base??null,split?.parts??null,split?.share??null,guestGrant??null)
+  run(db,`INSERT INTO payments(id,check_id,shift_id,amount,method,status,expires,reference,created,confirmed,items,split_base,split_parts,split_share,initiated_by,tip)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,paymentId,check.id,shift.id,amount,method,method==='demo'?'pending':'confirmed',method==='demo'?time+180000:null,
+    method==='terminal'?label(data.reference,80):null,time,method==='demo'?null:time,JSON.stringify(items),split?.base??null,split?.parts??null,split?.share??null,guestGrant??null,tip)
   if (method==='terminal') ensure(label(data.reference),'Enter the confirmed terminal reference.',400)
   audit(db,check.branch_id,guestGrant?'guest':'staff','payment_'+(method==='demo'?'reserved':'recorded'),paymentId,{method,amount})
-  return {paymentId,amount}
+  return {paymentId,amount,tip}
 }
 
 export function expire(db: DatabaseSync, branch: string) {
@@ -211,16 +220,18 @@ export function ticketList(db: DatabaseSync, branch: string) {
 
 export function shiftReport(db: DatabaseSync, shift: Row) {
   const checks = all(db,"SELECT * FROM checks WHERE shift_id=? AND status='closed'",shift.id).map(c=>bill(db,c))
-  const totals = all(db,"SELECT method,SUM(amount) total FROM payments WHERE shift_id=? AND status='confirmed' GROUP BY method",shift.id)
-  const refundTotals = all(db,'SELECT p.method,SUM(r.amount) total FROM refunds r JOIN payments p ON p.id=r.payment_id WHERE r.shift_id=? GROUP BY p.method',shift.id)
+  const totals = all(db,"SELECT method,SUM(amount+tip) total,SUM(tip) tips FROM payments WHERE shift_id=? AND status='confirmed' GROUP BY method",shift.id)
+  const refundTotals = all(db,'SELECT p.method,SUM(r.amount+r.tip_amount) total,SUM(r.tip_amount) tips FROM refunds r JOIN payments p ON p.id=r.payment_id WHERE r.shift_id=? GROUP BY p.method',shift.id)
   const tender = (method:string) => totals.find(p=>p.method===method)?.total??0
   const returned = (method:string) => refundTotals.find(p=>p.method===method)?.total??0
   const expected = shift.opening_cash + tender('cash')-returned('cash')
   const sum = (key:'total'|'subtotal'|'tax'|'discount') => checks.reduce((s,b)=>s+b[key],0)
-  return {shift,count:checks.length,gross:sum('total'),subtotal:sum('subtotal'),tax:sum('tax'),discount:sum('discount'),refunds:refundTotals.reduce((s,r)=>s+r.total,0),totals,refundTotals,expected,variance:shift.counted_cash==null?null:shift.counted_cash-expected}
+  return {shift,count:checks.length,gross:sum('total'),subtotal:sum('subtotal'),tax:sum('tax'),discount:sum('discount'),
+    tips:totals.reduce((s,r)=>s+r.tips,0)-refundTotals.reduce((s,r)=>s+r.tips,0),refunds:refundTotals.reduce((s,r)=>s+r.total,0),totals,refundTotals,expected,variance:shift.counted_cash==null?null:shift.counted_cash-expected}
 }
 
 export function staffAction(db: DatabaseSync, actor: Actor, data: Row, demo: boolean): Row {
+  if(actor.role==='owner') actor={...actor,role:'manager'}
   const {branch} = actor
   const action = data.action
   const key = label(data.checkId)
@@ -263,7 +274,7 @@ export function staffAction(db: DatabaseSync, actor: Actor, data: Row, demo: boo
       run(db,'UPDATE menu_items SET available=? WHERE id=?',Number(Boolean(data.available)),item.id)
     }
     if (action==='menu') {
-      const station = get(db,'SELECT id FROM stations WHERE id=? AND branch_id=?',label(data.station),branch)
+      const station = get(db,'SELECT id FROM stations WHERE id=? AND branch_id=? AND active=1',label(data.station),branch)
       ensure(station&&label(data.en)&&label(data.ur)&&label(data.category),'Add both menu names, category and a valid station.',400)
       const previous = data.itemId?get(db,'SELECT id FROM menu_items WHERE id=? AND branch_id=?',label(data.itemId),branch):null
       if (data.itemId) ensure(previous,'Menu item not found.',404)
@@ -284,18 +295,18 @@ export function staffAction(db: DatabaseSync, actor: Actor, data: Row, demo: boo
     if (action==='tableAdd') {
       const name = label(data.name,20)
       ensure(name && !get(db,'SELECT id FROM dining_tables WHERE branch_id=? AND label=?',branch,name),'Enter a unique table label.',400)
-      run(db,'INSERT INTO dining_tables VALUES(?,?,?,?,?,?)',id(),branch,name,label(data.zone,40)||'Main floor',quantity(data.seats,1,40),token())
+      run(db,'INSERT INTO dining_tables(id,branch_id,label,zone,seats,qr) VALUES(?,?,?,?,?,?)',id(),branch,name,label(data.zone,40)||'Main floor',quantity(data.seats,1,40),token())
     }
     if (action==='stationAdd') {
       ensure(label(data.name),'Enter a station name.',400)
-      run(db,'INSERT INTO stations VALUES(?,?,?)',id(),branch,label(data.name))
+      run(db,'INSERT INTO stations(id,branch_id,name) VALUES(?,?,?)',id(),branch,label(data.name))
     }
     if (action==='requireCode') run(db,'UPDATE branches SET require_code=? WHERE id=?',Number(Boolean(data.enabled)),branch)
     if (action==='device') {
       ensure(label(data.name),'Enter a device name.',400)
       const record = get(db,'SELECT devices FROM branches WHERE id=?',branch)!
       const devices = JSON.parse(record.devices)
-      devices.push({name:label(data.name),kind:label(data.kind,40)})
+      devices.push({id:id(),name:label(data.name),kind:label(data.kind,40)})
       run(db,'UPDATE branches SET devices=? WHERE id=?',JSON.stringify(devices),branch)
     }
     if (action==='tax') {
@@ -315,12 +326,15 @@ export function staffAction(db: DatabaseSync, actor: Actor, data: Row, demo: boo
     const p = get(db,"SELECT * FROM payments WHERE id=? AND check_id=? AND status='confirmed'",label(data.paymentId),check.id)
     ensure(p,'Confirmed payment not found.',404)
     const amount = quantity(data.amount,1,moneyMax)
-    const refunded = get(db,'SELECT COALESCE(SUM(amount),0) total FROM refunds WHERE payment_id=?',p.id)!.total
-    ensure(amount<=p.amount-refunded,'Refund exceeds the remaining refundable amount.')
+    const refunded = get(db,'SELECT COALESCE(SUM(amount),0) total,COALESCE(SUM(tip_amount),0) tips FROM refunds WHERE payment_id=?',p.id)!
+    const tips=quantity(data.tip??0,0,moneyMax)
+    ensure(amount<=p.amount-refunded.total&&tips<=p.tip-refunded.tips,'Refund exceeds the remaining refundable amount.')
     ensure(label(data.reason),'Enter a refund reason.',400)
     if (p.method==='terminal') ensure(data.externalConfirmed===true,'Confirm the refund on the original terminal first.')
     const refundId = id()
-    run(db,'INSERT INTO refunds VALUES(?,?,?,?,?,?,?)',refundId,p.id,activeShift(db,branch).id,amount,label(data.reason,200),actor.id,now())
+    run(db,'INSERT INTO refunds VALUES(?,?,?,?,?,?,?,?)',refundId,p.id,activeShift(db,branch).id,amount,label(data.reason,200),actor.id,now(),tips)
+    const fiscal=get(db,'SELECT id FROM fiscal_documents WHERE check_id=?',check.id)
+    if(fiscal)run(db,"INSERT INTO fiscal_adjustments VALUES(?,?,?,?,'preview')",id(),refundId,fiscal.id,now())
     audit(db,branch,actor.id,'refund',refundId,{amount,method:p.method})
     return {refundId}
   }
@@ -341,26 +355,28 @@ export function staffAction(db: DatabaseSync, actor: Actor, data: Row, demo: boo
     run(db,"UPDATE checks SET status='closed',closed=?,version=version+1 WHERE id=?",now(),check.id)
     run(db,'DELETE FROM guest_sessions WHERE check_id=?',check.id)
     if (view.total>0) run(db,"INSERT INTO fiscal_documents VALUES(?,?,'demo','preview',?)",id(),check.id,now())
+    consumeRecipes(db,branch,check.id,actor.id)
   } else if (action==='discount') {
     role(actor,'manager')
     locked(db,check)
     const amount=quantity(data.amount,0,moneyMax)
     ensure(amount<=bill(db,check).subtotal&&label(data.reason),'Enter a reason and a discount within the subtotal.',400)
     run(db,'UPDATE checks SET discount=?,version=version+1 WHERE id=?',amount,check.id)
-  } else if (action==='void') {
+  } else if (action==='void' || action==='amend') {
     role(actor,'manager')
     locked(db,check)
-    ensure(label(data.reason),'Enter a void reason.',400)
+    ensure(label(data.reason),'Enter a reason for the change.',400)
     const line = get(db,'SELECT l.* FROM order_lines l JOIN orders o ON o.id=l.order_id WHERE l.id=? AND o.check_id=? AND voided IS NULL',label(data.lineId),check.id)
     ensure(line,'Order item not found.',404)
     run(db,'UPDATE order_lines SET voided=? WHERE id=?',now(),line.id)
     run(db,"UPDATE tickets SET status='waiting',updated=? WHERE order_id=? AND station_id=?",now(),line.order_id,line.station_id)
-    editCheck(db,check)
+    if(action==='amend') addOrder(db,check,[{id:line.item_id,quantity:data.quantity,modifiers:data.modifiers,note:data.note}],'staff')
+    else editCheck(db,check)
   } else if (action==='move' || action==='merge') {
     role(actor,'manager','server','cashier')
     ensure(check.kind==='dine-in','Select a dine-in check.')
     locked(db,check)
-    const table=get(db,'SELECT id FROM dining_tables WHERE id=? AND branch_id=?',label(data.tableId),branch)
+    const table=get(db,'SELECT id FROM dining_tables WHERE id=? AND branch_id=? AND active=1',label(data.tableId),branch)
     ensure(table&&table.id!==check.table_id,'Choose a different table.',400)
     const target=get(db,"SELECT * FROM checks WHERE table_id=? AND status='open'",table.id)
     if (action==='move') {

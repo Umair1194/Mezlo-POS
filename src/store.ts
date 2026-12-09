@@ -40,9 +40,18 @@ export function openDatabase(path: string, demo: boolean) {
       db.exec(migration('002_equal_shares.sql'))
       db.exec('INSERT INTO schema_migrations VALUES (2)')
     }
+    if (!db.prepare('SELECT 1 FROM schema_migrations WHERE version=3').get()) {
+      db.exec(migration('003_operations.sql'))
+      db.exec('INSERT INTO schema_migrations VALUES (3)')
+    }
+    if (!db.prepare('SELECT 1 FROM schema_migrations WHERE version=4').get()) {
+      db.exec(migration('004_channel_metadata.sql'))
+      db.exec('INSERT INTO schema_migrations VALUES (4)')
+    }
   })
   if (demo) transactional(db, () => {
     if (!db.prepare('SELECT 1 FROM organizations LIMIT 1').get()) seed(db)
+    seedOperations(db)
   })
   else if (db.prepare("SELECT 1 FROM organizations WHERE id='saffron' OR id='second-org'").get()) {
     db.close()
@@ -68,20 +77,20 @@ export function businessDate(time = now()) {
 
 function seed(db: DatabaseSync) {
   db.exec(`
-    INSERT INTO organizations VALUES('saffron','Saffron House'),('second-org','Juniper Café');
+    INSERT INTO organizations(id,name) VALUES('saffron','Saffron House'),('second-org','Juniper Café');
     INSERT INTO branches(id,org_id,name,city,timezone) VALUES
       ('gulberg','saffron','Gulberg, Lahore','Lahore','Asia/Karachi'),
       ('juniper','second-org','Juniper Café','Lahore','Asia/Karachi');
-    INSERT INTO stations VALUES ('hot','gulberg','Hot kitchen'),('bar','gulberg','Beverage bar'),('cold','gulberg','Cold kitchen');
+    INSERT INTO stations(id,branch_id,name) VALUES ('hot','gulberg','Hot kitchen'),('bar','gulberg','Beverage bar'),('cold','gulberg','Cold kitchen');
     INSERT INTO tax_profiles VALUES ('demo-tax','gulberg','Illustrative pilot rate','2020-01-01','all','all',800);
   `)
   for (const [role, name] of [['manager','Ayesha Khan'],['server','Hassan Ali'],['cashier','Zara Malik'],['kitchen','Bilal Ahmed'],['other','Juniper Manager']]) {
     db.prepare('INSERT INTO users VALUES(?,?,?,?)').run(role, role, name, pin('table24'))
-    db.prepare('INSERT INTO memberships VALUES(?,?,?)').run(role, role === 'other' ? 'juniper' : 'gulberg', role === 'other' ? 'manager' : role)
+    db.prepare('INSERT INTO branch_access VALUES(?,?,?)').run(role, role === 'other' ? 'juniper' : 'gulberg', role === 'other' ? 'manager' : role)
   }
   for (let i = 1; i <= 12; i++) {
     const label = String(i).padStart(2,'0')
-    db.prepare('INSERT INTO dining_tables VALUES(?,?,?,?,?,?)').run('t'+label,'gulberg',label,i<=8?'Main floor':'Courtyard',i%4===1?2:i%4===0?6:4,token())
+    db.prepare('INSERT INTO dining_tables(id,branch_id,label,zone,seats,qr) VALUES(?,?,?,?,?,?)').run('t'+label,'gulberg',label,i<=8?'Main floor':'Courtyard',i%4===1?2:i%4===0?6:4,token())
   }
   const menu = [
     ['karahi','hot','Mains','Chicken Karahi','چکن کڑاہی','Tomato, ginger, green chilli and fresh coriander.',169000,[]],
@@ -115,7 +124,7 @@ function seed(db: DatabaseSync) {
     const stations = new Set<string>()
     for (const key of keys) {
       const row = db.prepare('SELECT * FROM menu_items WHERE id=?').get(key)!
-      db.prepare('INSERT INTO order_lines VALUES(?,?,?,?,?,?,?,?,?,NULL)').run(id(),order,row.station_id,row.id,row.en,key==='naan'?2:1,row.price,'','[]')
+      db.prepare('INSERT INTO order_lines(id,order_id,station_id,item_id,label,quantity,unit,note,modifiers,voided) VALUES(?,?,?,?,?,?,?,?,?,NULL)').run(id(),order,row.station_id,row.id,row.en,key==='naan'?2:1,row.price,'','[]')
       stations.add(String(row.station_id))
     }
     for (const station of stations) db.prepare('INSERT INTO tickets VALUES(?,?,?,?,?)').run(id(),order,station,status,at)
@@ -124,7 +133,32 @@ function seed(db: DatabaseSync) {
     const check = 'closed-'+i
     db.prepare(`INSERT INTO checks(id,branch_id,shift_id,kind,status,opened,closed,covers,code,rate) VALUES(?,?,?,'takeaway','closed',?,?,1,'-',800)`).run(check,'gulberg','seed-shift',time-3000000,time-2000000)
     db.prepare('INSERT INTO orders VALUES(?,?,?,?,?)').run(check,check,'gulberg','staff',time-3000000)
-    db.prepare("INSERT INTO order_lines VALUES(?,?, 'hot','karahi','Seeded takeaway sale',1,?,'','[]',NULL)").run(id(),check,base)
+    db.prepare("INSERT INTO order_lines(id,order_id,station_id,item_id,label,quantity,unit,note,modifiers,voided) VALUES(?,?, 'hot','karahi','Seeded takeaway sale',1,?,'','[]',NULL)").run(id(),check,base)
     db.prepare(`INSERT INTO payments(id,check_id,shift_id,amount,method,status,created,confirmed) VALUES(?,?,?,?,?,'confirmed',?,?)`).run(id(),check,'seed-shift',amount,i===2?'terminal':'cash',time-2000000,time-2000000)
+  }
+}
+
+function seedOperations(db: DatabaseSync) {
+  if (!db.prepare("SELECT 1 FROM branches WHERE id='gulberg' AND org_id='saffron'").get()) return
+  if (db.prepare("SELECT 1 FROM users WHERE id='demo-platform'").get()) return
+  for (const [role, name] of [
+    ['owner','Samina Malik'],['finance','Sara Ahmed'],['inventory','Omar Khan'],
+    ['host','Nida Ali'],['dispatcher','Hamza Shah'],['platform','Mezlo Support']
+  ]) {
+    db.prepare('INSERT INTO users VALUES(?,?,?,?)').run('demo-'+role,role,name,pin('table24'))
+    db.prepare('INSERT INTO branch_access VALUES(?,?,?)').run('demo-'+role,'gulberg',role)
+  }
+  db.exec(`
+    INSERT INTO branches(id,org_id,name,city,timezone) VALUES ('dha-demo','saffron','DHA, Lahore','Lahore','Asia/Karachi');
+    INSERT INTO branch_access VALUES ('demo-owner','dha-demo','owner');
+    INSERT INTO stations(id,branch_id,name) VALUES ('dha-hot','dha-demo','Hot kitchen');
+    INSERT INTO ingredients VALUES ('flour','gulberg','Wheat flour','kg',2000,1),('chicken','gulberg','Chicken','kg',3000,1),('mint','gulberg','Mint','kg',200,1);
+    INSERT INTO suppliers VALUES('demo-supplier','gulberg','Liberty Produce','','1');
+    INSERT INTO recipes VALUES ('naan','flour',125),('karahi','chicken',600),('soda','mint',10);
+    UPDATE branches SET channels='{"pickup":true,"delivery":true,"kiosk":true}',delivery_fee=15000 WHERE id='gulberg';
+  `)
+  db.prepare('INSERT INTO dining_tables(id,branch_id,label,zone,seats,qr) VALUES(?,?,?,?,?,?)').run('dha-table','dha-demo','01','Main floor',4,token())
+  for (const [item,amount] of [['flour',12000],['chicken',19000],['mint',2000]] as const){
+    db.prepare("INSERT INTO stock_movements VALUES(?,?,?,'count',?,'Opening demo stock','system','seed',?)").run(id(),'gulberg',item,amount,now())
   }
 }

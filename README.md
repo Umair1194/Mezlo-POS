@@ -35,3 +35,5 @@ Open [http://127.0.0.1:4545/pos](http://127.0.0.1:4545/pos). The local demo open
 - [Private staging deployment, backups and recovery](docs/deployment.md)
 - [Pilot hardware and verification checklist](docs/pilot-checklist.md)
 - Run the domain regression suite with `npm test`.
+
+See [Restaurant workflows and launch checks](docs/modules.md) for the expanded back office, mobile and role-specific entry points.

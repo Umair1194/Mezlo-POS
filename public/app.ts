@@ -1,13 +1,17 @@
+import { mountModules, roles } from './modules.js'
 type Data = Record<string, any>
 type CartItem = {id:string; quantity:number; modifiers:Record<string,string>; note:string; label:string; unit:number}
 const root = document.querySelector<HTMLElement>('#app')!
 const modal = document.querySelector<HTMLDialogElement>('#modal')!
 const notice = document.querySelector<HTMLElement>('#notice')!
+const publicRoute = location.pathname.match(/^\/(shop|kiosk|order|receipt)\/([\w-]+)$/)
 const guestToken = location.pathname.startsWith('/g/') ? location.pathname.split('/')[2] : null
 const qr = guestToken ? '/api/guest/'+encodeURIComponent(guestToken) : ''
 const nav = [
   ['pos','Floor plan','floor'],['kitchen','Kitchen display','kitchen'],['menu','Menu','menu'],
-  ['reports','Reports','chart'],['settings','Settings','gear'],['admin','Platform','shield']
+  ['channels','Order channels','bag'],['bookings','Reservations','clock'],['customers','Guests','people'],
+  ['inventory','Inventory','inventory'],['reports','Reports','chart'],['finance','Finance','cash'],
+  ['settings','Settings','gear'],['admin','Platform','shield']
 ]
 const paths: Record<string,string> = {
   floor:'<rect x="3.5" y="3.5" width="7" height="7" rx="1.4"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.4"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.4"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.4"/>',
@@ -29,6 +33,7 @@ const paths: Record<string,string> = {
   print:'<path d="M6 9V3h12v6M6 17H3V9h18v8h-3m-12-3h12v7H6zM6 12h1"/>',
   bag:'<path d="M5 8h14l2 12H3zM9 9V6a3 3 0 0 1 6 0v3"/>',
   sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l2 2m10 10 2 2m0-14-2 2M7 17l-2 2"/>',
+  inventory:'<path d="m3 7 9-4 9 4v10l-9 4-9-4zM3 7l9 4 9-4m-9 4v10m-5-16 9 4"/>',
 }
 const icon = (name:string, size=19) => '<svg aria-hidden="true" width="'+size+'" height="'+size+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">'+(paths[name]||paths.floor)+'</svg>'
 const safe = (x:unknown) => String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]!))
@@ -40,16 +45,18 @@ const newKey = () => globalThis.crypto.randomUUID?.() ?? [...globalThis.crypto.g
 const statusNames:Data = {available:'Available',waiting:'Open',preparing:'In kitchen',ready:'Ready',served:'Served',paid:'Paid',confirmed:'Confirmed',pending:'Pending',failed:'Failed',expired:'Expired'}
 const locales:Data = {menu:['Menu','مینو'],bill:['Bill','بل'],join:['Join table','میز میں شامل ہوں'],pay:['Pay at the counter','کاؤنٹر پر ادائیگی کریں'],unavailable:['Ask staff to open this table.','میز کھولنے کے لیے عملے سے کہیں۔'],order:['Place order','آرڈر دیں'],cart:['Your order','آپ کا آرڈر'],sold:['Sold out','دستیاب نہیں'],balance:['Balance due','باقی رقم'],starter:['Order from your table','اپنی میز سے آرڈر کریں'],ask:['If the order is not confirmed, ask staff for help.','اگر آرڈر کی تصدیق نہیں ہوئی تو عملے سے مدد لیں۔'],code:['Table code','میز کا کوڈ'],total:['Total','کل رقم'],placed:['Order sent to the kitchen.','آرڈر کچن میں بھیج دیا گیا ہے۔'],close:['Close','بند کریں'],empty:['No items on this bill yet.','ابھی بل میں کوئی آئٹم نہیں۔']}
 let language = localStorage.getItem('qr-language')==='ur'?1:0
+const guestMode=()=>Boolean(guestToken||publicRoute)
 const tr = (key:string) => locales[key]?.[language] ?? key
 let state:Data|null=null
 let guest:Data|null=null
 let useDemo=false
 let hostedDemo=false
-let page=location.pathname.slice(1)||'pos'
+let page=location.pathname.split('/')[1]||'pos'
+let subpage=location.pathname.split('/')[2]||''
 let selected='t04'
 let takeaway:string|null=null
 let filter='All tables'
-let tab='floor'
+let tab=subpage==='handheld'?'checks':'floor'
 let station='all'
 let category='All items'
 let guestTab='menu'
@@ -62,6 +69,7 @@ let timer:number|undefined
 let paymentId:string|null=null
 let needsRefresh=false
 let modalForm:(data:FormData)=>Promise<void>|void
+let installPrompt: (Event&{prompt:()=>Promise<void>})|null=null
 let alertTimer:number
 let ambiguous = new Map<string,string>()
 const queueName = 'qr-table-order-queue'
@@ -69,8 +77,8 @@ const cacheName = 'qr-table-offline'
 const read = (key:string,fallback:any) => {try{return JSON.parse(localStorage.getItem(key)||'null')??fallback}catch{return fallback}}
 const queue = ():Data[] => read(queueName,[])
 const setQueue = (items:Data[]) => localStorage.setItem(queueName,JSON.stringify(items))
-const canCash = () => ['manager','cashier'].includes(state?.actor.role)
-const isManager = () => state?.actor.role==='manager'
+const canCash = () => ['owner','manager','cashier'].includes(state?.actor.role)
+const isManager = () => ['owner','manager'].includes(state?.actor.role)
 const branchQueue = () => queue().filter(q=>q.branch===state?.actor.branch&&q.actor===state?.actor.id)
 function announce(message:string, error=false) {
   notice.className=error?'error':''
@@ -182,25 +190,27 @@ function tableStatus(b:Data|undefined) {
 }
 function render() {
   root.removeAttribute('aria-busy')
-  document.documentElement.lang=guestToken&&language?'ur':'en'
-  document.documentElement.dir=guestToken&&language?'rtl':'ltr'
-  document.body.classList.toggle('guest-page',Boolean(guestToken))
+  document.documentElement.lang=guestMode()&&language?'ur':'en'
+  document.documentElement.dir=guestMode()&&language?'rtl':'ltr'
+  document.body.classList.toggle('guest-page',Boolean(guestToken||publicRoute))
+  if(publicRoute) {renderPublic();return}
   if(guestToken) {renderGuest();return}
   if(!state) {renderLogin();return}
-  const allowed=state.actor.role==='kitchen'?['kitchen']:state.actor.role==='server'?['pos','kitchen','menu']:state.actor.role==='cashier'?['pos','kitchen','menu','reports']:nav.map(n=>n[0])
-  if(!allowed.includes(page)) page=allowed[0]
+  const mainRights:Data={owner:['pos','kitchen','menu','reports'],manager:['pos','kitchen','menu','reports'],server:['pos','kitchen','menu'],cashier:['pos','kitchen','menu','reports'],kitchen:['kitchen'],finance:['reports']}
+  const allowed=nav.map(n=>n[0]).filter(name=>(mainRights[state!.actor.role]||[]).includes(name)||modules.has(name)&&modules.allowed(name))
+  if(!allowed.includes(page)) {page=allowed[0]||'pos';subpage='';history.replaceState({},'','/'+page)}
   const shift=state.shifts?.[0]
-  const side='<aside class="sidebar"><a class="brand" href="/pos" data-page="pos"><img src="/icon.png" alt=""><span>QR<span class="brand-accent">Table</span><small>RESTAURANT POS</small></span></a><button class="branch" data-action="workspace"><span class="branch-icon">'+icon('floor',17)+'</span><span><strong>'+safe(state.branch.organization)+'</strong><small>'+safe(state.branch.name)+'</small></span>'+icon('down',15)+'</button><div class="nav-label">WORKSPACE</div><nav>'+nav.filter(n=>allowed.includes(n[0])).map(([key,title,img])=>'<a href="/'+key+'" data-page="'+key+'" '+(page===key?'aria-current="page"':'')+'>'+icon(img)+'<span>'+title+'</span>'+(page===key?'<i></i>':'')+'</a>').join('')+'</nav><div class="account"><button class="user" data-action="account"><span class="avatar">'+safe(state.actor.name.split(' ').map((x:string)=>x[0]).slice(0,2).join(''))+'</span><span><strong>'+safe(state.actor.name)+'</strong><small>'+safe(state.actor.role)+'</small></span>'+icon('dots',18)+'</button></div></aside>'
+  const side='<aside class="sidebar"><a class="brand" href="/pos" data-page="pos" aria-label="QR Table home"><img src="/icon.png" alt=""><span>QR<span class="brand-accent">Table</span><small>RESTAURANT POS</small></span></a><button class="branch" data-action="workspace" aria-label="Restaurant workspace"><span class="branch-icon">'+icon('floor',17)+'</span><span><strong>'+safe(state.branch.organization)+'</strong><small>'+safe(state.branch.name)+'</small></span>'+icon('down',15)+'</button><div class="nav-label">WORKSPACE</div><nav>'+nav.filter(n=>allowed.includes(n[0])).map(([key,title,img])=>'<a href="/'+key+'" data-page="'+key+'" '+(page===key?'aria-current="page"':'')+'>'+icon(img)+'<span>'+title+'</span>'+(page===key?'<i></i>':'')+'</a>').join('')+'</nav><div class="account"><button class="user" data-action="account" aria-label="Account for '+safe(state.actor.name)+'"><span class="avatar">'+safe(state.actor.name.split(' ').map((x:string)=>x[0]).slice(0,2).join(''))+'</span><span><strong>'+safe(state.actor.name)+'</strong><small>'+safe(state.actor.role)+'</small></span>'+icon('dots',18)+'</button></div></aside>'
   const header='<header class="topbar"><div class="crumb"><span>Workspace</span>'+icon('right',13)+'<strong>'+safe(nav.find(n=>n[0]===page)?.[1]||'Floor plan')+'</strong></div><div class="top-actions"><span class="today">'+icon('clock',16)+safe(day(Date.now()))+'</span><span class="connection"><i></i>'+ (forceOffline?'Offline':'Live')+'</span>'+button(branchQueue().length?'Sync queue ('+branchQueue().length+')':'Shift '+(shift&&!shift.shift.closed?'open':'details'),branchQueue().length?'queue':'goReports','top-button',branchQueue().length?'receipt':'sun')+'</div></header>'
-  const content=page==='pos'?floor():page==='kitchen'?kitchen():page==='menu'?staffMenu():page==='reports'?reports():page==='settings'?settings():platform()
+  const content=page==='pos'?floor():page==='kitchen'?kitchen():page==='menu'?staffMenu():page==='reports'?reports():modules.page(page,subpage,settings)
   root.innerHTML='<div class="workspace">'+side+'<section class="shell">'+header+(hostedDemo?'<div class="hosted-banner">Shared demo. Use sample orders and payments only.</div>':'')+(forceOffline?'<div class="offline-banner">Connection lost. Staff orders can be queued for open checks. Payment requires a connection.</div>':'')+'<div class="stage">'+content+'</div></section></div>'
 }
 
 function renderLogin() {
-  root.innerHTML='<section class="login"><div class="login-card"><img class="login-mark" src="/icon.png" alt=""><h1>Welcome to QR Table</h1><p>Sign in to your restaurant workspace.</p><form data-form="login"><label>Username<input name="username" autocomplete="username" required></label><label>Password<input type="password" name="password" autocomplete="current-password" required></label><button class="btn primary">Sign in</button></form>'+(useDemo?'<div class="demo-login"><strong>Try a demo role</strong><p>Demo accounts use the password <code>table24</code>.</p>'+['manager','server','cashier','kitchen'].map(role=>button(role,'loginDemo','secondary',undefined,'data-id="'+role+'"')).join('')+'</div>':'')+'</div></section>'
+  root.innerHTML='<section class="login"><div class="login-card"><img class="login-mark" src="/icon.png" alt=""><h1>Welcome to QR Table</h1><p>Sign in to your restaurant workspace.</p><form data-form="login"><label>Username<input name="username" autocomplete="username" required></label><label>Password<input type="password" name="password" autocomplete="current-password" required></label><button class="btn primary">Sign in</button></form>'+(useDemo?'<div class="demo-login"><strong>Try a demo role</strong><p>Shared workspace for sample data.</p>'+roles.map(role=>button(role,'loginDemo','secondary',undefined,'data-id="'+role+'"')).join('')+'</div>':'')+'</div></section>'
 }
 function floor() {
-  const tables=state!.tables||[]
+  const tables=(state!.tables||[]).filter((t:Data)=>t.active!==0)
   const checks=state!.checks||[]
   const shifts=state!.shifts||[]
   const cur=shifts[0]
@@ -221,7 +231,7 @@ function floor() {
     const status=tableStatus(b)
     return '<button class="table-card '+status+(selected===table.id&&!takeaway?' selected':'')+'" data-action="selectTable" data-id="'+safe(table.id)+'" aria-pressed="'+String(selected===table.id&&!takeaway)+'"><span class="table-top"><span class="table-number">'+safe(table.label)+'</span><span class="table-person">'+icon('people',15)+safe(b?.check.covers??table.seats)+'</span></span><span class="table-bottom">'+badge(status)+'<span>'+ (b?mins(b.check.opened):'')+'</span></span></button>'
   }
-  return '<div class="page-heading"><div><div class="eyebrow"><i></i> FRONT OF HOUSE</div><h1>Floor plan<span>.</span></h1><p>Manage tables, keep orders moving, and close checks.</p></div><div class="page-actions">'+button('Takeaway','takeaway','secondary','bag')+button('Open table','openPicker','primary','plus')+'</div></div>'+
+  return '<div class="page-heading"><div><div class="eyebrow"><i></i> FRONT OF HOUSE</div><h1>Floor plan<span>.</span></h1><p>Manage tables, keep orders moving, and close checks.</p></div><div class="page-actions">'+button('Handheld view','handheld','secondary','menu')+button('Takeaway','takeaway','secondary','bag')+button('Open table','openPicker','primary','plus')+'</div></div>'+
     '<div class="metrics">'+metrics.map(([name,value,img,color])=>'<div class="metric"><div class="metric-icon '+color+'">'+icon(String(img),20)+'</div><div><span>'+name+'</span><strong>'+safe(value)+'</strong></div></div>').join('')+'</div>'+
     '<div class="floor-layout"><section class="floor-panel"><div class="panel-head"><div class="tabs"><button data-action="floorTab" data-id="floor" class="'+(tab==='floor'?'active':'')+'">Tables</button><button data-action="floorTab" data-id="checks" class="'+(tab==='checks'?'active':'')+'">Open checks <small>'+open+'</small></button></div><label class="filter"><span class="sr-only">Floor area</span><select id="zone"><option>All tables</option>'+zones.map(z=>'<option '+(z===filter?'selected':'')+'>'+safe(z)+'</option>').join('')+'</select></label></div>'+
     (tab==='floor'?'<div class="floor-content">'+zones.filter(z=>filter==='All tables'||filter===z).map(z=>'<div class="floor-zone"><h2>'+safe(z)+' <span>'+visible.filter((t:Data)=>t.zone===z).length+' tables</span></h2><div class="tables">'+visible.filter((t:Data)=>t.zone===z).map(card).join('')+'</div></div>').join('')+(tables.length?'':'<p class="empty">Add a table in Settings to start service.</p>')+'</div><div class="legend">'+['available','waiting','preparing','ready','served','paid'].map(badge).join('')+'</div>':'<div class="list">'+checks.map((b:Data)=>'<button class="list-row" data-action="selectCheck" data-id="'+safe(b.check.id)+'"><strong>'+ (labelFor(b)?'Table '+safe(labelFor(b)):'Takeaway')+'</strong>'+badge(tableStatus(b))+'<span>'+money(b.balance)+'</span>'+icon('right',16)+'</button>').join('')+(checks.length?'':'<p class="empty">No open checks.</p>')+'</div>')+
@@ -233,7 +243,7 @@ function checkPanel(b:Data|undefined,t:Data|undefined) {
   if(!b) return '<section class="check-panel">'+header+'<div class="empty check-empty">'+icon('receipt',36)+'<h3>'+(t?'This table is available':'No table selected')+'</h3>'+(t?button('Open table','openSelected','primary','plus'):'')+'</div></section>'
   const lines = b.lines.filter((x:Data)=>!x.voided)
   const entries=lines.map((l:Data)=>'<div class="check-item"><span class="qty">'+l.quantity+'×</span><div><strong>'+safe(l.label)+'</strong><small>'+safe([...(l.modifiers||[]),l.note].filter(Boolean).join(' · '))+'</small></div><b>'+money(l.quantity*l.unit)+'</b></div>').join('')
-  return '<section class="check-panel">'+header+'<div class="check-body"><div class="check-sub"><strong>Current check</strong><span>'+lines.reduce((s:number,l:Data)=>s+l.quantity,0)+' items</span></div><div class="check-lines">'+(entries||'<p class="empty">Add menu items to this check.</p>')+'</div>'+button('Add items','order','add-items','plus')+'</div><div class="check-total"><div><span>Subtotal</span><span>'+money(b.subtotal)+'</span></div>'+(b.discount?'<div><span>Discount</span><span>−'+money(b.discount)+'</span></div>':'')+'<div><span>Tax ('+(b.check.rate/100)+'%)</span><span>'+money(b.tax)+'</span></div>'+(b.paid?'<div><span>Paid</span><span>'+money(b.paid)+'</span></div>':'')+(b.held?'<div><span>Pending</span><span>'+money(b.held)+'</span></div>':'')+'<div class="due"><strong>Balance due</strong><strong>'+money(b.balance)+'</strong></div>'+(canCash()?(b.balance?button('Take payment','pay','primary block','cash'):button('Close check','closeCheck','primary block','check')):'')+'</div></section>'
+  return '<section class="check-panel">'+header+'<div class="check-body"><div class="check-sub"><strong>Current check</strong><span>'+lines.reduce((s:number,l:Data)=>s+l.quantity,0)+' items</span></div><div class="check-lines">'+(entries||'<p class="empty">Add menu items to this check.</p>')+'</div>'+button('Add items','order','add-items','plus')+'</div><div class="check-total"><div><span>Subtotal</span><span>'+money(b.subtotal)+'</span></div>'+(b.discount?'<div><span>Discount</span><span>−'+money(b.discount)+'</span></div>':'')+(b.serviceFee?'<div><span>Delivery</span><span>'+money(b.serviceFee)+'</span></div>':'')+'<div><span>Tax ('+(b.check.rate/100)+'%)</span><span>'+money(b.tax)+'</span></div>'+(b.paid?'<div><span>Paid</span><span>'+money(b.paid)+'</span></div>':'')+(b.held?'<div><span>Pending</span><span>'+money(b.held)+'</span></div>':'')+'<div class="due"><strong>Balance due</strong><strong>'+money(b.balance)+'</strong></div>'+(canCash()?(b.balance?button('Take payment','pay','primary block','cash'):button('Close check','closeCheck','primary block','check')):'')+'</div></section>'
 }
 
 function heading(kicker:string,title:string,copy:string,actions='') {
@@ -242,7 +252,7 @@ function heading(kicker:string,title:string,copy:string,actions='') {
 function kitchen() {
   const tickets=state!.tickets.filter((t:Data)=>station==='all'||t.station_id===station)
   return heading('BACK OF HOUSE','Kitchen display','Track orders by station and update the floor when a dish is ready.')+
-  '<div class="chips">'+[['all','All stations'],...state!.stations.map((s:Data)=>[s.id,s.name])].map(([key,name])=>button(name,'station',key===station?'primary':'secondary',undefined,'data-id="'+safe(key)+'"')).join('')+'</div>'+
+  '<div class="chips">'+[['all','All stations'],...state!.stations.filter((s:Data)=>s.active!==0).map((s:Data)=>[s.id,s.name])].map(([key,name])=>button(name,'station',key===station?'primary':'secondary',undefined,'data-id="'+safe(key)+'"')).join('')+'</div>'+
   '<div class="kitchen-grid">'+['waiting','preparing','ready','served'].map(status=>'<section class="kitchen-lane"><header>'+badge(status)+'<span>'+tickets.filter((t:Data)=>t.status===status).length+'</span></header>'+
   tickets.filter((t:Data)=>t.status===status).map((t:Data)=>'<article class="ticket"><div class="ticket-top"><div><small>'+safe(t.station)+'</small><h2>'+ (t.table_label?'Table '+safe(t.table_label):'Takeaway')+'</h2></div><span>'+mins(t.created)+'</span></div><p>'+safe(t.source==='guest'?'QR order':'Staff order')+'</p><ul>'+t.items.map((l:Data)=>'<li class="'+(l.voided?'voided':'')+'"><b>'+l.quantity+'× '+safe(l.label)+'</b>'+(l.voided?'<span>Voided</span>':'')+'<small>'+safe([...l.modifiers,l.note].filter(Boolean).join(' · '))+'</small></li>').join('')+'</ul><div class="ticket-actions">'+button('Print','ticketPrint','secondary','print','data-id="'+safe(t.id)+'"')+(status==='served'?'':button(({waiting:'Start prep',preparing:'Mark ready',ready:'Mark served'} as Data)[status],'ticketNext','primary',undefined,'data-id="'+safe(t.id)+'"'))+'</div></article>').join('')+'</section>').join('')+'</div>'
 }
@@ -252,22 +262,28 @@ function staffMenu() {
 }
 function reports() {
   const view=state!.shifts?.[0]
-  const details=view?'<div class="tile-grid report-tiles">'+[['Gross sales',money(view.gross)],['Expected cash',money(view.expected)],['Taxes',money(view.tax)],['Discounts',money(view.discount)],['Refunds',money(view.refunds)],['Closed checks',view.count]].map(([k,v])=>'<article class="info-card"><p>'+k+'</p><h2>'+safe(v)+'</h2></article>').join('')+'</div><div class="settings-grid"><section class="info-card"><h2>Payment methods</h2>'+['cash','terminal','demo'].map(m=>'<div class="data-row"><span>'+safe(methodName(m))+'</span><strong>'+money(view.totals.find((p:Data)=>p.method===m)?.total||0)+'</strong></div>').join('')+'</section><section class="info-card"><h2>Shift record</h2><div class="data-row"><span>Opened</span><strong>'+clock(view.shift.opened)+'</strong></div><div class="data-row"><span>Opening cash</span><strong>'+money(view.shift.opening_cash)+'</strong></div><div class="data-row"><span>Counted cash</span><strong>'+(view.shift.counted_cash===null?'—':money(view.shift.counted_cash))+'</strong></div><div class="data-row"><span>Cash variance</span><strong>'+(view.variance===null?'—':money(view.variance))+'</strong></div></section></div>':'<div class="info-card empty">Open a shift to start tracking sales.</div>'
+  const details=view?'<div class="tile-grid report-tiles">'+[['Gross sales',money(view.gross)],['Expected cash',money(view.expected)],['Taxes',money(view.tax)],['Tips',money(view.tips)],['Discounts',money(view.discount)],['Refunds',money(view.refunds)],['Closed checks',view.count]].map(([k,v])=>'<article class="info-card"><p>'+k+'</p><h2>'+safe(v)+'</h2></article>').join('')+'</div><div class="settings-grid"><section class="info-card"><h2>Payment methods</h2>'+['cash','terminal','demo'].map(m=>'<div class="data-row"><span>'+safe(methodName(m))+'</span><strong>'+money(view.totals.find((p:Data)=>p.method===m)?.total||0)+'</strong></div>').join('')+'</section><section class="info-card"><h2>Shift record</h2><div class="data-row"><span>Opened</span><strong>'+clock(view.shift.opened)+'</strong></div><div class="data-row"><span>Opening cash</span><strong>'+money(view.shift.opening_cash)+'</strong></div><div class="data-row"><span>Counted cash</span><strong>'+(view.shift.counted_cash===null?'—':money(view.shift.counted_cash))+'</strong></div><div class="data-row"><span>Cash variance</span><strong>'+(view.variance===null?'—':money(view.variance))+'</strong></div></section></div>':'<div class="info-card empty">Open a shift to start tracking sales.</div>'
   return heading('RESTAURANT OPERATIONS','Shift report','Compare recorded tenders with cash counted at shift close.',canCash()?button(view&&!view.shift.closed?'Close shift':'Open shift',view&&!view.shift.closed?'shiftClose':'shiftOpen','primary','cash'):'')+details+
-  '<section class="info-card report-checks"><h2>Closed checks</h2>'+(state!.closed||[]).map((b:Data)=>'<div class="data-row"><div><strong>'+ (labelFor(b)?'Table '+safe(labelFor(b)):'Takeaway')+'</strong><small>'+safe(day(b.check.closed))+' · '+clock(b.check.closed)+'</small></div><span>'+money(b.adjustedTotal)+'</span><div>'+button('Receipt','receipt','secondary','receipt','data-id="'+b.check.id+'"')+(isManager()&&b.payments.length?button('Refund','refund','secondary',undefined,'data-id="'+b.check.id+'"'):'')+'</div></div>').join('')+'</section><section class="info-card report-checks"><h2>Previous shifts</h2>'+(state!.shifts||[]).slice(1).map((v:Data)=>'<div class="data-row"><span>'+safe(day(v.shift.opened))+' · '+clock(v.shift.opened)+'</span><strong>'+safe(v.count)+' checks</strong><span>'+money(v.gross)+'</span><span>Cash variance '+money(v.variance)+'</span></div>').join('')+'</section>'
+  '<section class="info-card report-checks"><h2>Closed checks</h2>'+(state!.closed||[]).map((b:Data)=>'<div class="data-row"><div><strong>'+ (labelFor(b)?'Table '+safe(labelFor(b)):'Takeaway')+'</strong><small>'+safe(day(b.check.closed))+' · '+clock(b.check.closed)+'</small></div><span>'+money(b.adjustedTotal)+'</span><div>'+button('Receipt','receipt','secondary','receipt','data-id="'+b.check.id+'"')+button('Share','receiptShare','secondary',undefined,'data-id="'+b.check.id+'"')+(isManager()&&b.payments.length?button('Refund','refund','secondary',undefined,'data-id="'+b.check.id+'"'):'')+'</div></div>').join('')+'</section><section class="info-card report-checks"><h2>Previous shifts</h2>'+(state!.shifts||[]).slice(1).map((v:Data)=>'<div class="data-row"><span>'+safe(day(v.shift.opened))+' · '+clock(v.shift.opened)+'</span><strong>'+safe(v.count)+' checks</strong><span>'+money(v.gross)+'</span><span>Cash variance '+money(v.variance)+'</span></div>').join('')+'</section>'
 }
 function settings() {
   const branch=state!.branch
-  return heading('RESTAURANT OPERATIONS','Settings','Manage the floor, guest access, stations and pilot devices.')+
-  '<div class="settings-grid"><section class="info-card"><div class="tile-top"><h2>Tables and QR codes</h2>'+button('Add table','tableAdd','secondary','plus')+'</div>'+
-  state!.tables.map((t:Data)=>'<div class="data-row"><span>Table '+safe(t.label)+' <small>'+safe(t.zone)+'</small></span>'+button('Table QR','showQR','secondary','qr','data-id="'+safe(t.id)+'"')+'</div>').join('')+'</section><div class="column"><section class="info-card"><h2>Guest access</h2><p>Require the four-digit code from the current server check before guests can place an order.</p>'+button(branch.require_code?'Disable table codes':'Require table codes','requireCode','secondary')+'</section><section class="info-card"><div class="tile-top"><h2>Kitchen stations</h2>'+button('Add station','stationAdd','secondary','plus')+'</div>'+state!.stations.map((s:Data)=>'<div class="data-row">'+safe(s.name)+'</div>').join('')+'</section><section class="info-card"><div class="tile-top"><h2>Devices</h2>'+button('Add device','device','secondary','plus')+'</div>'+JSON.parse(branch.devices).map((d:Data)=>'<div class="data-row"><strong>'+safe(d.name)+'</strong><span>'+safe(d.kind)+'</span></div>').join('')+'<p>Print uses the browser’s configured printer.</p></section><section class="info-card"><div class="tile-top"><h2>Tax profiles</h2>'+button('Add profile','tax','secondary','plus')+'</div>'+state!.taxProfiles.map((p:Data)=>'<div class="data-row"><span>'+safe(p.label)+' <small>'+safe(p.service)+' · '+safe(p.effective)+'</small></span><strong>'+p.rate/100+'%</strong></div>').join('')+'</section></div></div>'
+  const forItem=(id:string)=>'data-id="'+safe(id)+'"'
+  const devices=JSON.parse(branch.devices).map((d:Data,i:number)=>({...d,id:d.id||'legacy-'+i}))
+  const stations=state!.stations
+  const tableRows=state!.tables.map((t:Data)=>'<div class="module-row"><div><strong>Table '+safe(t.label)+'</strong><small>'+safe(t.zone)+(t.active?'':' · Archived')+'</small></div><div class="module-actions">'+
+    (t.active?button('Table QR','showQR','secondary','qr',forItem(t.id))+button('Replace QR','tableRotate','secondary',undefined,forItem(t.id)):'')+
+    button('Edit','tableEdit','secondary',undefined,forItem(t.id))+button(t.active?'Archive':'Restore','tableArchive','secondary',undefined,forItem(t.id))+'</div></div>').join('')
+  return heading('RESTAURANT OPERATIONS','Branch settings','Manage tables, guest access, stations and pilot devices.')+
+  '<div class="settings-grid"><section class="info-card"><div class="tile-top"><h2>Tables and QR codes</h2>'+button('Add table','tableAdd','secondary','plus')+'</div>'+tableRows+'</section><div class="column">'+
+  '<section class="info-card"><h2>Guest access</h2><p>Require a four-digit code from the server before guests can join a table.</p>'+button(branch.require_code?'Disable table codes':'Require table codes','requireCode','secondary')+'</section>'+
+  '<section class="info-card"><h2>Ordering and payments</h2><div class="module-actions">'+button('Order channels','channelConfig','secondary')+button('Payment methods','paymentConfig','secondary')+'</div></section>'+
+  '<section class="info-card"><div class="tile-top"><h2>Kitchen stations</h2>'+button('Add station','stationAdd','secondary','plus')+'</div>'+stations.map((i:Data)=>'<div class="module-row"><strong>'+safe(i.name)+(i.active?'':' · Archived')+'</strong><div class="module-actions">'+button('Edit','stationEdit','secondary',undefined,forItem(i.id))+button(i.active?'Archive':'Restore','stationArchive','secondary',undefined,forItem(i.id))+'</div></div>').join('')+'</section>'+
+  '<section class="info-card"><div class="tile-top"><h2>Devices</h2>'+button('Add device','device','secondary','plus')+'</div>'+devices.map((d:Data)=>'<div class="module-row"><div><strong>'+safe(d.name)+'</strong><small>'+safe(d.kind)+'</small></div><div class="module-actions">'+button('Edit','deviceEdit','secondary',undefined,forItem(d.id))+button('Remove','deviceRemove','secondary',undefined,forItem(d.id))+'</div></div>').join('')+'<p>Use the browser’s configured printer for receipts and tickets.</p></section>'+
+  '<section class="info-card"><div class="tile-top"><h2>Tax profiles</h2>'+button('Add profile','tax','secondary','plus')+'</div>'+state!.taxProfiles.map((p:Data)=>'<div class="data-row"><span>'+safe(p.label)+' <small>'+safe(p.service)+' · '+safe(p.effective)+'</small></span><strong>'+p.rate/100+'%</strong>'+
+    (p.effective>new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Karachi'}).format(Date.now())?button('Remove','taxRemove','secondary',undefined,forItem(p.id)):'')+'</div>').join('')+'</section></div></div>'
 }
-function platform() {
-  const payments=state!.closed.flatMap((b:Data)=>b.payments).filter((p:Data)=>p.method==='demo')
-  const pending=state!.checks.flatMap((b:Data)=>b.payments).filter((p:Data)=>p.method==='demo')
-  return heading('BRANCH SUPPORT','Platform','Review demo integrations and branch activity.')+
-  '<div class="settings-grid"><section class="info-card"><h2>Payment reconciliation</h2><p>Demo methods simulate payment states. Terminal transactions are staff-recorded.</p>'+[...pending,...payments].map((p:Data)=>'<div class="data-row"><code>'+safe(p.id.slice(0,8))+'</code>'+badge(p.status)+'<strong>'+money(p.amount)+'</strong></div>').join('')+'</section><section class="info-card"><h2>Fiscal previews</h2><p>Demo records are for testing the receipt workflow.</p>'+state!.fiscal.map((f:Data)=>'<div class="data-row"><code>'+safe(f.id.slice(0,8))+'</code>'+badge(f.status)+'<strong>'+clock(f.created)+'</strong></div>').join('')+'</section></div><section class="info-card report-checks"><h2>Branch activity</h2>'+state!.audit.map((a:Data)=>'<div class="data-row"><strong>'+safe(a.action.replaceAll('_',' '))+'</strong><span>'+safe(a.actor)+'</span><span>'+clock(a.created)+'</span></div>').join('')+'</section>'
-}
+
 function methodName(value:string) {return ({cash:'Cash',terminal:'Bank terminal',demo:'Demo digital'} as Data)[value]||value}
 function renderGuest() {
   const header='<header class="guest-header"><a class="guest-logo" href="'+safe(location.pathname)+'"><img src="/icon.png" alt=""><strong>QR Table</strong></a>'+button(language?'English':'اردو','language','secondary')+'</header>'
@@ -308,7 +324,7 @@ async function actionReload(data:Data,message?:string) {
   return result
 }
 function openPicker(tableId?:string) {
-  const available=state!.tables.filter((t:Data)=>!state!.checks.some((b:Data)=>b.check.table_id===t.id))
+  const available=state!.tables.filter((t:Data)=>t.active!==0&&!state!.checks.some((b:Data)=>b.check.table_id===t.id))
   if(!available.length){announce('All tables are open.',true);return}
   dialog('Open a table',boxForm(tableId?'':select('table','Table',available.map((t:Data)=>[t.id,'Table '+t.label+' · '+t.zone])),'Open table').replace('<button',field('covers','Guests','required min="1" max="40" value="2"','number')+'<button'),'open',async(form)=>{
     selected=tableId||String(form.get('table'))
@@ -324,20 +340,20 @@ function cartBody() {
   return '<div class="cart-body">'+(cart.map((l,i)=>'<div class="data-row"><span>'+l.quantity+'× '+safe(l.label)+'</span><span>'+money(l.unit*l.quantity)+'</span><button aria-label="Remove item" class="icon-button" data-action="cartRemove" data-id="'+i+'">'+icon('close',15)+'</button></div>').join('')||'<p>'+safe(guestToken?tr('empty'):'Choose items to send to the kitchen.')+'</p>')+'</div>'+(cart.length?boxForm('',guestToken?tr('order'):'Send to kitchen'):'')
 }
 function addItem(item:Data) {
-  const fields=item.modifiers.map((g:Data)=>select('mod_'+g.id,language&&guestToken?g.ur:g.en,[
-    ['',language&&guestToken?(g.required?'انتخاب کریں':'کوئی نہیں'):(g.required?'Choose an option':'None')],
-    ...g.options.map((o:Data)=>[o.id,(language&&guestToken?o.ur:o.en)+(o.delta?' +'+money(o.delta):'')])
+  const fields=item.modifiers.map((g:Data)=>select('mod_'+g.id,language&&guestMode()?g.ur:g.en,[
+    ['',language&&guestMode()?(g.required?'انتخاب کریں':'کوئی نہیں'):(g.required?'Choose an option':'None')],
+    ...g.options.map((o:Data)=>[o.id,(language&&guestMode()?o.ur:o.en)+(o.delta?' +'+money(o.delta):'')])
   ])).join('')
-  dialog(language&&guestToken?item.ur:item.en,boxForm(fields+field('quantity',language&&guestToken?'تعداد':'Quantity','value="1" min="1" max="24" required','number')+field('note',language&&guestToken?'نوٹ':'Kitchen note','maxlength="200"'),'Add to order'),'item',form=>{
+  dialog(language&&guestMode()?item.ur:item.en,boxForm(fields+field('quantity',language&&guestMode()?'تعداد':'Quantity','value="1" min="1" max="24" required','number')+field('note',language&&guestMode()?'نوٹ':'Kitchen note','maxlength="200"'),'Add to order'),'item',form=>{
     const modifiers:Record<string,string>={}
     let unit=item.price
     for(const group of item.modifiers) {
       const option=group.options.find((o:Data)=>o.id===form.get('mod_'+group.id))
-      if(!option&&group.required)throw Error('Choose an option for '+(language&&guestToken?group.ur:group.en)+'.')
+      if(!option&&group.required)throw Error('Choose an option for '+(language&&guestMode()?group.ur:group.en)+'.')
       if(option) {modifiers[group.id]=option.id;unit+=option.delta}
     }
-    cart.push({id:item.id,label:language&&guestToken?item.ur:item.en,unit,quantity:Number(form.get('quantity')),modifiers,note:String(form.get('note')??'')})
-    if(guestToken) {modal.close();render();announce(language?'شامل کر دیا گیا':'Added to your order.')}
+    cart.push({id:item.id,label:language&&guestMode()?item.ur:item.en,unit,quantity:Number(form.get('quantity')),modifiers,note:String(form.get('note')??'')})
+    if(guestMode()) {modal.close();render();announce(language?'شامل کر دیا گیا':'Added to your order.')}
     else orderMenu()
   })
 }
@@ -353,12 +369,12 @@ async function sendOrder() {
 function payDialog() {
   const b=guestToken?guest?.bill:activeBill()
   if(!b) return
-  dialog(guestToken?'Demo digital checkout':'Take payment','<div class="payment-amount"><span>Available balance</span><strong>'+money(b.balance-b.held)+'</strong></div>'+boxForm((guestToken?'<p>Sandbox simulation. No money moves.</p>':select('method','Payment method',[['cash','Cash'],['terminal','Confirmed bank terminal']])+field('reference','Terminal reference (if applicable)','maxlength="80"'))+
+  dialog(guestToken?'Demo digital checkout':'Take payment','<div class="payment-amount"><span>Available balance</span><strong>'+money(b.balance-b.held)+'</strong></div>'+boxForm((guestToken?'<p>Sandbox simulation. No money moves.</p>':select('method','Payment method',([['cash','Cash'],['terminal','Confirmed bank terminal']] as [string,string][]).filter(([key])=>JSON.parse(state!.branch.payment_methods).includes(key)))+field('reference','Terminal reference (if applicable)','maxlength="80"'))+field('tip','Optional tip (PKR)','value="0" min="0" step=".01"','number')+
   select('mode','Payment amount',[['full','Full available balance'],['custom','Custom amount'],['equal','Equal share'],['items','Selected items']])+
   '<div class="split-fields" data-split="custom" hidden>'+field('amount','Amount (PKR)','min="0.01" step="0.01"','number')+'</div>'+
   '<div class="split-fields" data-split="equal" hidden>'+field('parts','Split into','value="2" min="2" max="20"','number')+field('share','Share number','value="1" min="1" max="20"','number')+'</div>'+
   '<div class="split-fields" data-split="items" hidden>'+b.lines.filter((l:Data)=>!l.voided).map((l:Data)=>'<label class="check-input"><input type="checkbox" name="items" value="'+safe(l.id)+'">'+l.quantity+'× '+safe(l.label)+'</label>').join('')+'</div>',guestToken?'Reserve demo payment':'Record payment'),'pay',async(form)=>{
-    const data={action:guestToken?'reserve':'payment',...(guestToken?{}:{checkId:b.check.id,method:form.get('method'),reference:form.get('reference')}),version:b.check.version,mode:form.get('mode'),amount:inputMoney(form),parts:Number(form.get('parts')),share:Number(form.get('share')),items:form.getAll('items')}
+    const data={action:guestToken?'reserve':'payment',...(guestToken?{}:{checkId:b.check.id,method:form.get('method'),reference:form.get('reference')}),version:b.check.version,mode:form.get('mode'),amount:inputMoney(form),tip:inputMoney(form,'tip'),parts:Number(form.get('parts')),share:Number(form.get('share')),items:form.getAll('items')}
     if(!guestToken) {await actionReload(data,'Payment recorded.');return}
     const result=await submitAction(data)
     paymentId=result.paymentId
@@ -378,7 +394,7 @@ function receipt(b:Data, guestCopy=false) {
   b.lines.filter((l:Data)=>!l.voided).map((l:Data)=>'<div class="data-row"><span>'+l.quantity+'× '+safe(l.label)+'</span><b>'+money(l.unit*l.quantity)+'</b></div>').join('')+
   '<div class="data-row"><span>Tax</span><b>'+money(b.tax)+'</b></div>'+(b.discount?'<div class="data-row"><span>Discount</span><b>'+money(b.discount)+'</b></div>':'')+
   '<div class="data-row"><strong>Bill total</strong><b>'+money(b.total)+'</b></div>'+
-  b.payments.filter((p:Data)=>p.status==='confirmed').map((p:Data)=>'<div class="data-row"><span>'+safe(methodName(p.method))+'</span><b>'+money(p.amount)+'</b></div>').join('')+
+  b.payments.filter((p:Data)=>p.status==='confirmed').map((p:Data)=>'<div class="data-row"><span>'+safe(methodName(p.method))+(p.tip?' · includes '+money(p.tip)+' tip':'')+'</span><b>'+money(p.amount+(p.tip||0))+'</b></div>').join('')+
   (b.refunded?'<div class="data-row"><span>Refunds</span><b>'+money(b.refunded)+'</b></div>':'')+'<div class="data-row"><strong>Balance due</strong><b>'+money(b.balance)+'</b></div><small>Payment record. Fiscal integration is in demo mode.</small></div>'+button('Print receipt','print','primary block','print'),'receipt')
 }
 function showQR(t:Data, qrOrigin=location.origin) {
@@ -396,7 +412,7 @@ function optionsDialog() {
   dialog('Check options',(t&&!takeaway?button('Table QR','showQR','secondary block','qr','data-id="'+safe(t.id)+'"'):'')+
   (state!.branch.require_code&&b&&!takeaway?'<p>Current guest code <strong>'+safe(b.check.code)+'</strong></p>':'')+
   (b&&t&&!takeaway?button('Move or merge table','move','secondary block','floor'):'')+
-  (b&&isManager()?button('Apply discount','discount','secondary block')+button('Void an item','void','secondary block'):'')+
+  (b&&isManager()?button('Apply discount','discount','secondary block')+button('Edit an item','amendChoose','secondary block')+button('Void an item','void','secondary block'):'')+
   (b&&b.paid?button('Payment receipt','receipt','secondary block','receipt','data-id="'+b.check.id+'"'):'')+
   (b&&canCash()&&!b.balance?button('Close check','closeCheck','primary block','check'):''),'options')
 }
@@ -407,8 +423,9 @@ async function signIn(username:string,password:string) {
   listen()
 }
 function goto(next:string) {
-  page=next
-  history.pushState({},'',next==='pos'?'/pos':'/'+next)
+  ;[page,subpage='']=next.replace(/^\//,'').split('/')
+  if(page==='pos'&&subpage==='handheld')tab='checks'
+  history.pushState({},'','/'+next.replace(/^\//,''))
   render()
   if(needsRefresh) {
     needsRefresh=false
@@ -416,13 +433,34 @@ function goto(next:string) {
   }
 }
 
+const modules=mountModules({
+  state:()=>state!,heading,safe,money,clock,day,button,field,select,boxForm,dialog,
+  action:actionReload,submit:submitAction,api,goto,close:()=>modal.close(),refresh,
+  resetBranch:()=>{cart=[];takeaway=null;selected='';filter='All tables';station='all';eventStream?.close();eventStream=null;listen()},
+  announce
+})
+
 const commands:Record<string,(key:string)=>unknown> = {
   loginDemo:key=>signIn(key,'table24'),
   account:()=>dialog('Your workspace','<p>'+safe(state!.actor.name)+' · '+safe(state!.actor.role)+'</p>'+button('Sign out','logout','secondary block','logout')+
-      (useDemo?'<p>Switch demo role</p><div class="chips">'+['manager','server','cashier','kitchen'].map(r=>button(r,'switchRole','secondary',undefined,'data-id="'+r+'"')).join('')+'</div>':''),'account'),
+      button('Install or add to home screen','install','secondary block')+
+      (useDemo?'<p>Switch demo role</p><div class="chips">'+roles.map(r=>button(r,'switchRole','secondary',undefined,'data-id="'+r+'"')).join('')+'</div>':''),'account'),
   logout:async()=>{await api('/api/logout',{});localStorage.setItem('qr-signed-out','1');localStorage.removeItem(cacheName);state=null;cart=[];eventStream?.close();eventStream=null;modal.close();render()},
   switchRole:async key=>{eventStream?.close();eventStream=null;modal.close();cart=[];await signIn(key,'table24')},
-  workspace:()=>dialog('Restaurant workspace','<p><strong>'+safe(state!.branch.organization)+'</strong></p><p>'+safe(state!.branch.name)+'</p>','workspace'),
+  workspace:()=>dialog('Restaurant workspace','<p><strong>'+safe(state!.branch.organization)+'</strong></p><p>'+safe(state!.branch.name)+'</p>'+
+    (state!.actor.role==='owner'?(state!.workspace?.branches||[]).filter((i:Data)=>i.active&&i.id!==state!.branch.id)
+      .map((i:Data)=>button('Switch to '+i.name,'switchBranch','secondary block',undefined,'data-id="'+safe(i.id)+'"')).join(''):''),'workspace'),
+  install:async()=>{
+    if(installPrompt) {
+      modal.close()
+      await installPrompt.prompt()
+      installPrompt=null
+      return
+    }
+    dialog('Add QR Table to your home screen','<p>On iPhone, open the Share menu in Safari and choose Add to Home Screen. On Android, use Install app or Add to Home screen in the browser menu.</p>','install')
+  },
+  channelCheck:key=>{goto('pos');commands.selectCheck(key)},
+  handheld:()=>goto('pos/handheld'),
   goReports:()=>{if(canCash())goto('reports');else announce('Ask a cashier or manager to view shift details.')},
   floorTab:key=>{tab=key;render()},
   selectTable:key=>{selected=key;takeaway=null;cart=[];render();if(innerWidth<790)document.querySelector('.check-panel')?.scrollIntoView({block:'nearest'})},
@@ -459,8 +497,30 @@ const commands:Record<string,(key:string)=>unknown> = {
     dialog('Void an item',boxForm(select('line','Item',b.lines.filter((l:Data)=>!l.voided).map((l:Data)=>[l.id,l.quantity+'× '+l.label]))+field('reason','Reason'),'Void item'),'void',
     f=>actionReload({action:'void',checkId:b.check.id,lineId:f.get('line'),reason:f.get('reason')},'Item voided. The kitchen has the update.'))
   },
+  amendChoose:()=>{
+    const check=activeBill()
+    const lines=check?.lines?.filter((row:Data)=>!row.voided)||[]
+    if(!lines.length)return announce('This check has no items to edit.',true)
+    dialog('Choose an item to edit',lines.map((l:Data)=>button(l.quantity+'× '+l.label,'amend','secondary block',undefined,'data-id="'+safe(l.id)+'"')).join(''),'amend')
+  },
+  amend:key=>{
+    const b=activeBill()
+    const line=b?.lines.find((row:Data)=>row.id===key&&!row.voided)
+    const item=state?.menu.find((row:Data)=>row.id===line?.item_id&&row.published&&row.available)
+    if(!line||!item)return announce('This item is unavailable. Void the original line to remove it.',true)
+    const fields=item.modifiers.map((group:Data)=>{
+      const selected=group.options.find((o:Data)=>line.modifiers.includes(o.en))
+      const choices:[string,string][]=[['',group.required?'Choose an option':'None'],...group.options.map((o:Data)=>[o.id,o.en])]
+      choices.sort(([a],[b])=>Number(b===(selected?.id??''))-Number(a===(selected?.id??'')))
+      return select('mod_'+group.id,group.en,choices)
+    }).join('')
+    dialog('Edit '+item.en,boxForm(fields+field('quantity','Quantity','required min="1" max="24" value="'+line.quantity+'"','number')+
+      field('note','Kitchen note','maxlength="200" value="'+safe(line.note)+'"')+field('reason','Reason for change'),'Send correction'),'amend',f=>
+      actionReload({action:'amend',checkId:b.check.id,lineId:key,quantity:Number(f.get('quantity')),note:f.get('note'),reason:f.get('reason'),
+        modifiers:Object.fromEntries(item.modifiers.map((g:Data)=>[g.id,f.get('mod_'+g.id)]))},'Kitchen received the correction.'))
+  },
   order:()=>orderMenu(),
-  addItem:key=>{const m=(guestToken?guest?.menu:state?.menu)?.find((x:Data)=>x.id===key&&x.available); if(m)addItem(m)},
+  addItem:key=>{const m=(publicRoute?publicState?.menu:guestToken?guest?.menu:state?.menu)?.find((x:Data)=>x.id===key&&x.available); if(m)addItem(m)},
   cart:()=>dialog(tr('cart'),cartBody(),'cart',sendOrder),
   cartRemove:key=>{cart.splice(Number(key),1);if(guestToken){render();dialog(tr('cart'),cartBody(),'cart',sendOrder)}else orderMenu()},
   pay:payDialog,
@@ -494,9 +554,9 @@ const commands:Record<string,(key:string)=>unknown> = {
     const b=state!.closed.find((r:Data)=>r.check.id===key)
     if(!b)return
     dialog('Record refund',boxForm(select('payment','Original payment',b.payments.filter((p:Data)=>p.status==='confirmed').map((p:Data)=>[p.id,methodName(p.method)+' · '+money(p.amount)]))+
-    field('amount','Refund amount (PKR)','min="0.01" step="0.01" required','number')+field('reason','Refund reason')+
+    field('amount','Refund amount (PKR)','min="0.01" step="0.01" required','number')+field('tip','Refunded tip (PKR)','value="0" min="0" step=".01"','number')+field('reason','Refund reason')+
     '<label class="check-input"><input type="checkbox" name="external"> For bank terminal, refund completed externally</label>','Record refund'),'refund',
-    f=>actionReload({action:'refund',checkId:key,paymentId:f.get('payment'),amount:inputMoney(f),reason:f.get('reason'),externalConfirmed:f.has('external')},'Refund recorded.'))
+    f=>actionReload({action:'refund',checkId:key,paymentId:f.get('payment'),amount:inputMoney(f),reason:f.get('reason'),tip:inputMoney(f,'tip'),externalConfirmed:f.has('external')},'Refund recorded.'))
   },
   menuAdd:()=>editMenu(),
   menuEdit:key=>editMenu(state!.menu.find((m:Data)=>m.id===key)),
@@ -525,7 +585,7 @@ const commands:Record<string,(key:string)=>unknown> = {
 }
 
 function editMenu(item?:Data) {
-  const stations: [string,string][] = state!.stations.map((s:Data)=>[s.id,s.name])
+  const stations: [string,string][] = state!.stations.filter((s:Data)=>s.active!==0).map((s:Data)=>[s.id,s.name])
   if(item)stations.sort(([a],[b])=>Number(b===item.station_id)-Number(a===item.station_id))
   const groups:Data[]=[...(item?.modifiers??[])]
   while(groups.length<2)groups.push({options:[]})
@@ -579,7 +639,7 @@ document.addEventListener('click',event=>{
     goto(el.dataset.page)
     return
   }
-  const command=commands[el.dataset.action||'']
+  const command=commands[el.dataset.action||'']||modules.commands[el.dataset.action||'']||publicCommands[el.dataset.action||'']
   if(command) { event.preventDefault(); void execute(()=>command(el.dataset.id||'')) }
 })
 document.addEventListener('submit',event=>{
@@ -596,9 +656,10 @@ document.addEventListener('change',event=>{
   if(el.id==='zone'){filter=el.value;render()}
   if(el.name==='mode')modal.querySelectorAll<HTMLElement>('[data-split]').forEach(div=>div.hidden=div.dataset.split!==el.value)
 })
-window.addEventListener('popstate',()=>{page=location.pathname.slice(1)||'pos';render()})
+window.addEventListener('popstate',()=>{page=location.pathname.split('/')[1]||'pos';subpage=location.pathname.split('/')[2]||'';render()})
 window.addEventListener('online',()=>{void refresh().then(syncQueue)})
 window.addEventListener('offline',()=>{toggleOnline(true);render()})
+window.addEventListener('beforeinstallprompt',event=>{event.preventDefault();installPrompt=event as typeof installPrompt})
 modal.addEventListener('close',()=>{
   if(needsRefresh&&!busy) {
     needsRefresh=false
@@ -606,6 +667,7 @@ modal.addEventListener('close',()=>{
   }
 })
 async function init() {
+  if(publicRoute) {await refreshPublic();window.setInterval(()=>{ if(publicRoute?.[1]==='order'&&!busy&&!modal.open&&document.visibilityState==='visible')void refreshPublic().catch(()=>{}) },8000);return}
   try {
     const health=await api('/api/health')
     useDemo=health.demo
@@ -618,10 +680,132 @@ async function init() {
   listen()
   if(!guestToken&&'serviceWorker' in navigator) void navigator.serviceWorker.register('/sw.js').catch(()=>{})
   timer=window.setInterval(async()=>{
-    if(busy||modal.open||document.activeElement?.matches('input,select,textarea'))return
+    if(busy||modal.open||document.visibilityState!=='visible'||document.activeElement?.matches('input,select,textarea'))return
     await refresh(true).catch(()=>{})
     if(!guestToken) await syncQueue()
   },guestToken?7500:10000)
 }
 window.addEventListener('pagehide',()=>{clearInterval(timer);eventStream?.close()})
+
+
+let publicState:Data|null=null
+let publicError=''
+let publicChannel='pickup'
+let publicDemoPayment:string|null=null
+const publicType=publicRoute?.[1]||''
+const publicId=publicRoute?.[2]||''
+const publicApi=publicRoute?'/api/'+(['shop','kiosk'].includes(publicType)?'shop':publicType)+'/'+encodeURIComponent(publicId):''
+async function refreshPublic(){
+  try {
+    publicState=await api(publicApi)
+    publicError=''
+    if(publicType==='kiosk') publicChannel='kiosk'
+    else if(publicState?.branch?.channels&&!publicState.branch.channels[publicChannel])publicChannel=publicState.branch.channels.pickup?'pickup':'delivery'
+  } catch(e) {publicError=(e as Error).message}
+  render()
+}
+async function publicWrite(path:string,data:Data) {
+  const fingerprint=path+JSON.stringify(data)
+  const key=ambiguous.get(fingerprint)||newKey()
+  ambiguous.set(fingerprint,key)
+  try {
+    const result=await api(path,{...data,key})
+    ambiguous.delete(fingerprint)
+    return result
+  } catch(e) {
+    if(e instanceof HttpError&&e.status<500)ambiguous.delete(fingerprint)
+    throw e
+  }
+}
+function renderPublic(){
+  const p=publicState
+  const head='<header class="guest-header"><a href="'+safe(location.pathname)+'" class="guest-logo"><img src="/icon.png" alt=""><strong>QR Table</strong></a>'+
+    (['shop','kiosk'].includes(publicType)?button(language?'English':'اردو','language','secondary'):'')+'</header>'
+  if(!p||publicError){
+    root.innerHTML='<div class="guest-wrap">'+head+'<div class="info-card"><h1>Service unavailable</h1><p>'+safe(publicError||'Loading…')+'</p>'+button('Retry','publicRefresh','primary')+'</div></div>';return
+  }
+  const isMenu=['shop','kiosk'].includes(publicType)
+  const organization=isMenu?p.branch.organization:p.organization
+  const intro='<div class="guest-hero"><span class="eyebrow guest-eyebrow">'+safe(isMenu?p.branch.name:p.branch)+'</span><h1>'+safe(organization)+'<span>.</span></h1><p>'+
+    safe(publicType==='receipt'?'Shared payment receipt':publicType==='order'?'Order status':publicType==='kiosk'?(language?'کاؤنٹر آرڈر':'Counter order'):(language?'براہ راست آرڈر کریں':'Order from the restaurant'))+'</p></div>'
+  let body=''
+  if(isMenu) {
+    const channels=p.branch.channels
+    const eligible=publicType==='kiosk'?(channels.kiosk?['kiosk']:[]):['pickup','delivery'].filter(x=>channels[x])
+    const controls='<div class="public-controls">'+eligible.map(ch=>button(({pickup:language?'پک اپ':'Pickup',delivery:language?'ڈیلیوری':'Delivery',kiosk:language?'کاؤنٹر':'Counter pickup'} as Data)[ch],'publicChannel',publicChannel===ch?'primary':'secondary',undefined,'data-id="'+ch+'"')).join('')+
+      (publicType==='shop'&&p.branch.bookings?button(language?'میز بک کریں':'Request a reservation','publicBooking','secondary','clock'):'')+'</div>'
+    const items=p.menu.filter((i:Data)=>i.published)
+    body=controls+(eligible.length?'<div class="guest-menu">'+items.map((i:Data)=>'<article class="guest-item"><div><h2>'+safe(language?i.ur:i.en)+'</h2>'+
+      (language?'':'<p>'+safe(i.description)+'</p>')+'<strong>'+money(i.price)+'</strong></div><button class="round-add" data-action="addItem" data-id="'+safe(i.id)+'" aria-label="'+safe('Add '+(language?i.ur:i.en))+'" '+(i.available?'':'disabled')+'>'+(i.available?icon('plus',22):safe(tr('sold')))+'</button></article>').join('')+
+      '</div>':'<p class="module-empty">Ordering is unavailable right now.</p>')+
+      (cart.length&&eligible.length?'<div class="guest-sticky">'+button(tr('cart')+' ('+cart.reduce((sum,l)=>sum+l.quantity,0)+')','publicCart','primary block','bag')+'</div>':'')
+  } else {
+    const bill=p.bill
+    const label=publicType==='order'?'<span class="module-pill">'+safe(String(p.status).replaceAll('-',' '))+'</span>':''
+    const paymentRows=bill.payments.filter((l:Data)=>l.status==='confirmed').map((l:Data)=>'<div class="data-row"><span>'+safe(methodName(l.method))+'</span><strong>'+money(l.amount+(l.tip||0))+'</strong></div>').join('')
+    body='<section class="guest-bill"><div class="tile-top"><h2>'+safe(publicType==='receipt'?'Payment receipt':'Your order')+'</h2>'+label+'</div>'+
+      bill.lines.filter((l:Data)=>!l.voided).map((l:Data)=>'<div class="data-row"><span>'+l.quantity+'× '+safe(l.label)+'</span><strong>'+money(l.unit*l.quantity)+'</strong></div>').join('')+
+      (bill.serviceFee?'<div class="data-row"><span>Delivery</span><strong>'+money(bill.serviceFee)+'</strong></div>':'')+
+      (bill.discount?'<div class="data-row"><span>Discount</span><strong>−'+money(bill.discount)+'</strong></div>':'')+
+      '<div class="data-row"><span>Tax</span><strong>'+money(bill.tax)+'</strong></div><div class="data-row"><strong>Bill total</strong><strong>'+money(bill.total)+'</strong></div>'+
+      paymentRows+(bill.refunded?'<div class="data-row"><span>Principal refunded</span><strong>'+money(bill.refunded)+'</strong></div>':'')+
+      (publicType==='order'&&p.status!=='cancelled'?'<div class="data-row"><strong>Balance due</strong><strong>'+money(bill.balance)+'</strong></div>':'')+
+      (publicType==='order'&&p.status!=='cancelled'&&bill.balance>bill.held&&p.demo?button('Try demo payment','publicPay','primary block','cash'):'')+
+      (publicType==='receipt'||bill.paid?button('Print receipt','publicPrint','secondary block','print'):'')+'</section>'
+  }
+  root.innerHTML='<div class="guest-wrap">'+head+intro+(p.demo&&publicType!=='receipt'?'<div class="hosted-banner">Shared demo. Enter sample information only.</div>':'')+body+'</div>'
+}
+function showPublicCart() {
+  const address=publicChannel==='delivery'?field('address','Delivery address','required maxlength="180"'):''
+  const customer=publicChannel==='kiosk'?'':field('customer','Name','required maxlength="65"')
+  const contact=publicChannel==='kiosk'?'':field('contact','Phone'+(publicChannel==='delivery'?'':' (optional)'),publicChannel==='delivery'?'required':'','tel')
+  const chosen=cart.map((r,i)=>'<div class="data-row"><strong>'+r.quantity+'× '+safe(r.label)+'</strong><span>'+money(r.unit*r.quantity)+'</span><button class="icon-button" aria-label="Remove item" data-action="publicRemove" data-id="'+i+'">'+icon('close',15)+'</button></div>').join('')
+  const p=publicState!.branch
+  const delivery=publicChannel==='delivery'?'<p>Delivery fee '+money(p.delivery_fee)+'. Tax is shown on the bill after ordering.</p>':''
+  dialog('Review order',chosen+(cart.length?delivery+boxForm(customer+contact+address+(contact?'<label class="check-input"><input type="checkbox" name="consent"> Opt in to loyalty and offers</label>':''),'Place order'):'<p>Your order is empty.</p>'),
+    'public',async f=>{
+      const result=await publicWrite(publicApi+'/order',{channel:publicChannel,customer:f.get('customer'),contact:f.get('contact'),address:f.get('address'),
+        consent:f.has('consent'),items:cart.map(({id,quantity,modifiers,note})=>({id,quantity,modifiers,note}))})
+      location.assign('/order/'+encodeURIComponent(result.grant))
+    })
+}
+const publicCommands:Record<string,(key:string)=>unknown>={
+  publicRefresh:refreshPublic,
+  publicChannel:key=>{publicChannel=key;render()},
+  publicCart:showPublicCart,
+  publicRemove:key=>{cart.splice(Number(key),1);render();showPublicCart()},
+  publicBooking:()=>dialog('Request a reservation',boxForm(field('name','Guest name')+field('contact','Contact phone','required','tel')+
+    field('covers','Party size','required min="1" max="40" value="2"','number')+field('slot','Date and time in Asia/Karachi','required','datetime-local')+
+    field('note','Note (optional)','maxlength="180"'),'Request reservation'),'public',async f=>{
+      await publicWrite(publicApi+'/booking',{kind:'reservation',name:f.get('name'),contact:f.get('contact'),covers:Number(f.get('covers')),
+        slot:Date.parse(String(f.get('slot'))+'+05:00'),note:f.get('note')})
+      dialog('Request received','<p>The restaurant will confirm your reservation using the contact number you provided.</p>','public')
+    }),
+  publicPay:()=>{
+    const bill=publicState!.bill
+    dialog('Demo payment','<p>No funds move during this simulation.</p>'+boxForm(field('amount','Amount (PKR)','required step=".01" min=".01" value="'+(bill.balance-bill.held)/100+'"','number')+
+      field('tip','Optional tip (PKR)','step=".01" min="0" value="0"','number'),'Reserve demo payment'),'public',async f=>{
+      const result=await publicWrite(publicApi+'/action',{action:'reserve',mode:'custom',version:bill.check.version,amount:inputMoney(f),tip:inputMoney(f,'tip')})
+      publicDemoPayment=result.paymentId
+      dialog('Simulate provider response','<p>Reserved '+money(result.amount)+'.</p><div class="dialog-buttons">'+button('Simulate decline','publicPayResult','secondary',undefined,'data-id="failed"')+
+        button('Simulate confirmation','publicPayResult','primary',undefined,'data-id="confirmed"')+'</div>','public')
+    })
+  },
+  publicPayResult:async key=>{
+    await publicWrite(publicApi+'/action',{action:'demoEvent',paymentId:publicDemoPayment,outcome:key})
+    publicDemoPayment=null
+    modal.close()
+    await refreshPublic()
+    announce(key==='confirmed'?'Demo payment confirmed.':'Demo payment declined.')
+  },
+  publicPrint:()=>{
+    const p=publicState!
+    const copy=root.querySelector('.guest-bill')?.cloneNode(true) as HTMLElement|undefined
+    if(!copy)return
+    copy.querySelectorAll('button').forEach(button=>button.remove())
+    dialog('Payment receipt','<div class="print-sheet receipt-view"><h2>'+safe(p.organization)+'</h2><p>'+safe(p.branch)+'</p>'+copy.innerHTML+
+      '<small>Payment record. Fiscal integration is in demo mode.</small></div>'+button('Print receipt','print','primary block','print'),'public')
+  }
+}
+
 void init().catch(e=>{announce((e as Error).message,true);render()})

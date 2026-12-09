@@ -14,15 +14,15 @@ try {
       'Usage: node src/provision.ts branch ORGANIZATION_ID ORGANIZATION_NAME BRANCH_ID BRANCH_NAME [CITY]',400)
     ensure(!['saffron','second-org'].includes(organizationId),'Choose a non-demo organization ID.',400)
     transactional(db,()=>{
-      run(db,'INSERT INTO organizations VALUES(?,?) ON CONFLICT(id) DO NOTHING',organizationId,organizationName)
+      run(db,'INSERT INTO organizations(id,name) VALUES(?,?) ON CONFLICT(id) DO NOTHING',organizationId,organizationName)
       run(db,'INSERT INTO branches(id,org_id,name,city,timezone) VALUES(?,?,?,?,?)',branchId,organizationId,branchName,city,'Asia/Karachi')
-      for(const name of ['Hot kitchen','Beverage bar']) run(db,'INSERT INTO stations VALUES(?,?,?)',id(),branchId,name)
+      for(const name of ['Hot kitchen','Beverage bar']) run(db,'INSERT INTO stations(id,branch_id,name) VALUES(?,?,?)',id(),branchId,name)
       audit(db,branchId,'operator','branch_provisioned',branchId)
     })
     console.log('Branch provisioned: '+branchId)
   } else if(command==='staff') {
     const [branch,role,username,name]=args
-    ensure(branch&&['manager','server','cashier','kitchen'].includes(role)&&/^[\w.-]{3,80}$/.test(username??'')&&name,
+    ensure(branch&&['owner','manager','server','cashier','kitchen','finance','inventory','host','dispatcher'].includes(role)&&/^[\w.-]{3,80}$/.test(username??'')&&name,
       'Usage: node src/provision.ts staff BRANCH_ID ROLE USERNAME NAME. Pass the password through standard input.',400)
     ensure(get(db,'SELECT id FROM branches WHERE id=?',branch),'Branch not found.',404)
     const existing=get(db,'SELECT id FROM users WHERE username=?',username)
@@ -31,7 +31,7 @@ try {
     transactional(db,()=>{
       const userId=existing?.id??id()
       if(!existing)run(db,'INSERT INTO users VALUES(?,?,?,?)',userId,username,name,pin(password))
-      run(db,'INSERT INTO memberships VALUES(?,?,?)',userId,branch,role)
+      run(db,'INSERT INTO branch_access VALUES(?,?,?)',userId,branch,role)
       audit(db,branch,'operator','staff_provisioned',userId,{role})
     })
     console.log('Staff membership provisioned for '+branch)

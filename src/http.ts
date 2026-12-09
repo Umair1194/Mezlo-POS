@@ -5,7 +5,9 @@ import { resolve } from 'node:path'
 import { stripTypeScriptTypes } from 'node:module'
 import QRCode from 'qrcode-terminal/vendor/QRCode/index.js'
 import { ensure, hash, now, Problem, token, transactional, verifyPassword } from './store.ts'
-import { all, audit, bill, expire, get, guestAction, guestBill, menus, run, shiftReport, staffAction, ticketList, withRetry, type Actor } from './operations.ts'
+import { addOrder, all, audit, bill, expire, get, guestAction, guestBill, menus, run, shiftReport, staffAction, startCheck, ticketList, withRetry, type Actor } from './operations.ts'
+import { inventoryAction, inventoryData, inventoryRoles, text } from './inventory.ts'
+import { accountingRows, bookData, bookingRoles, channelData, channelRoles, contactsData, createFulfillment, feature, financeRoles, importDemoMarketplace, managementAction, managementRoles, organizationData, platformData, publicBranch, reconciliationData, submitBooking } from './management.ts'
 
 const clients = new Set<{branch:string;response:ServerResponse}>()
 const attempts = new Map<string,{count:number;time:number}>()
@@ -51,7 +53,9 @@ function throttle(key:string, limit:number) {
 }
 function staff(db:DatabaseSync,req:IncomingMessage): Actor {
   const user = get(db,`SELECT u.id,u.name,s.branch_id branch,m.role FROM staff_sessions s JOIN users u ON u.id=s.user_id
-    JOIN memberships m ON m.user_id=u.id AND m.branch_id=s.branch_id WHERE s.token=? AND expires>?`,hash(cookie(req,'qr_staff')),now())
+    JOIN branch_access m ON m.user_id=u.id AND m.branch_id=s.branch_id
+    JOIN branches b ON b.id=m.branch_id JOIN organizations o ON o.id=b.org_id
+    WHERE s.token=? AND expires>? AND b.active=1 AND o.status='active'`,hash(cookie(req,'qr_staff')),now())
   ensure(user,'Sign in to continue.',401)
   return user as Actor
 }
@@ -59,7 +63,8 @@ function branchInfo(db:DatabaseSync,branch:string) {
   return get(db,'SELECT b.*,o.name organization FROM branches b JOIN organizations o ON b.org_id=o.id WHERE b.id=?',branch)!
 }
 function activeTable(db:DatabaseSync,qr:string) {
-  const table=get(db,'SELECT * FROM dining_tables WHERE qr=?',qr)
+  const table=get(db,`SELECT t.* FROM dining_tables t JOIN branches b ON b.id=t.branch_id JOIN organizations o ON o.id=b.org_id
+    WHERE t.qr=? AND t.active=1 AND b.active=1 AND o.status='active'`,qr)
   ensure(table,'Table QR not found.',404)
   return {table,branch:branchInfo(db,table.branch_id),check:get(db,"SELECT * FROM checks WHERE table_id=? AND status='open'",table.id)}
 }
@@ -69,19 +74,52 @@ function authorizedGuest(db:DatabaseSync,req:IncomingMessage, check:Record<strin
 
 function state(db:DatabaseSync,actor:Actor,demo:boolean,hosted:boolean) {
   const branch=branchInfo(db,actor.branch)
+  if(actor.role==='platform') return {actor,branch:{id:branch.id,name:'Platform operations',organization:'Mezlo POS'},demo,hosted,platform:platformData(db,actor)}
   expire(db,actor.branch)
-  const tickets=ticketList(db,actor.branch)
-  const stations=all(db,'SELECT * FROM stations WHERE branch_id=? ORDER BY rowid',actor.branch)
-  const base={actor,branch,stations,tickets,demo,hosted}
+  const managers=managementRoles.includes(actor.role)
+  const canRunFloor=['owner','manager','server','cashier'].includes(actor.role)
+  const tickets=canRunFloor||actor.role==='kitchen'?ticketList(db,actor.branch):[]
+  const stations=all(db,'SELECT * FROM stations WHERE branch_id=? AND (active=1 OR ?=1) ORDER BY rowid',actor.branch,Number(managers))
+  const workspace=organizationData(db,actor)
+  const base={actor,branch,stations,tickets,demo,hosted,workspace}
   if(actor.role==='kitchen') return base
-  const checks=all(db,"SELECT * FROM checks WHERE branch_id=? AND status='open' ORDER BY opened",actor.branch).map(c=>bill(db,c))
-  const tables=all(db,'SELECT * FROM dining_tables WHERE branch_id=? ORDER BY rowid',actor.branch)
-  const shifts=['manager','cashier'].includes(actor.role)?all(db,'SELECT * FROM shifts WHERE branch_id=? ORDER BY opened DESC LIMIT 20',actor.branch).map(s=>shiftReport(db,s)):[]
-  const closed=['manager','cashier'].includes(actor.role)?all(db,`SELECT c.*, d.label table_label FROM checks c LEFT JOIN dining_tables d ON d.id=c.table_id WHERE c.branch_id=? AND c.status='closed' ORDER BY c.closed DESC LIMIT 30`,actor.branch).map(c=>bill(db,c)):[]
-  return {...base,checks,tables,menu:menus(db,actor.branch,actor.role==='manager'),shifts,closed,
-    fiscal:actor.role==='manager'?all(db,'SELECT f.* FROM fiscal_documents f JOIN checks c ON c.id=f.check_id WHERE c.branch_id=? ORDER BY created DESC LIMIT 30',actor.branch):[],
-    taxProfiles:actor.role==='manager'?all(db,'SELECT * FROM tax_profiles WHERE branch_id=? ORDER BY effective DESC',actor.branch):[],
-    audit:actor.role==='manager'?all(db,'SELECT action,actor,target,created FROM audit WHERE branch_id=? ORDER BY created DESC LIMIT 30',actor.branch):[]}
+  const checks=canRunFloor?all(db,"SELECT * FROM checks WHERE branch_id=? AND status='open' ORDER BY opened",actor.branch).map(c=>bill(db,c)):[]
+  const tables=canRunFloor||bookingRoles.includes(actor.role)?all(db,'SELECT id,label,zone,seats,active,CASE WHEN ? THEN qr ELSE NULL END qr FROM dining_tables WHERE branch_id=? AND (active=1 OR ?=1) ORDER BY rowid',Number(canRunFloor),actor.branch,Number(managers)):[]
+  const shifts=financeRoles.includes(actor.role)?all(db,'SELECT * FROM shifts WHERE branch_id=? ORDER BY opened DESC LIMIT 20',actor.branch).map(s=>shiftReport(db,s)):[]
+  const closed=financeRoles.includes(actor.role)?all(db,`SELECT c.*, d.label table_label FROM checks c LEFT JOIN dining_tables d ON d.id=c.table_id WHERE c.branch_id=? AND c.status='closed' ORDER BY c.closed DESC LIMIT 30`,actor.branch).map(c=>bill(db,c)):[]
+  const enabled=(value:string)=>workspace.org.features.includes(value)
+  return {...base,checks,tables,menu:canRunFloor||['inventory','dispatcher'].includes(actor.role)?menus(db,actor.branch,managers||actor.role==='inventory'):[],shifts,closed,
+    occupancy:all(db,"SELECT table_id FROM checks WHERE branch_id=? AND status='open' AND table_id IS NOT NULL",actor.branch).map(c=>c.table_id),
+    inventory:enabled('inventory')&&inventoryRoles.includes(actor.role)?inventoryData(db,actor.branch):null,
+    bookings:enabled('bookings')&&bookingRoles.includes(actor.role)?bookData(db,actor.branch):null,
+    contacts:enabled('contacts')&&bookingRoles.includes(actor.role)?contactsData(db,actor.branch):null,
+    channels:enabled('channels')&&channelRoles.includes(actor.role)?channelData(db,actor.branch):null,
+    finance:enabled('reconciliation')&&financeRoles.includes(actor.role)?reconciliationData(db,actor.branch):null,
+    fiscal:financeRoles.includes(actor.role)?all(db,'SELECT f.* FROM fiscal_documents f JOIN checks c ON c.id=f.check_id WHERE c.branch_id=? ORDER BY created DESC LIMIT 30',actor.branch):[],
+    taxProfiles:managers?all(db,'SELECT * FROM tax_profiles WHERE branch_id=? ORDER BY effective DESC',actor.branch):[],
+    audit:managers?all(db,'SELECT action,actor,target,created FROM audit WHERE branch_id=? ORDER BY created DESC LIMIT 30',actor.branch):[]}
+}
+
+function roleAction(db:DatabaseSync,actor:Actor,data:Record<string,any>,demo:boolean) {
+  const action=text(data.action)
+  if(action==='channelDemoImport')return importDemoMarketplace(db,actor,data,demo)
+  if(action.startsWith('stock')) {
+    ensure(feature(db,actor.branch,'inventory'),'Inventory is not enabled for this branch.',403)
+    return inventoryAction(db,actor,data)
+  }
+  if(action==='platformDiagnostics') {
+    ensure(actor.role==='platform','Platform access is required.',403)
+    const grant=get(db,'SELECT * FROM support_grants WHERE id=? AND actor=? AND revoked IS NULL AND expires>?',text(data.id),actor.id,now())
+    ensure(grant,'An active support session is required.',403)
+    audit(db,grant.branch_id,actor.id,'support_diagnostics_read',grant.id)
+    return {pendingPayments:get(db,`SELECT COUNT(*) count FROM payments p JOIN checks c ON c.id=p.check_id
+      WHERE c.branch_id=? AND p.status='pending' AND p.expires>?`,grant.branch_id,now())!.count,
+      settlementExceptions:get(db,"SELECT COUNT(*) count FROM settlements WHERE branch_id=? AND status='exception'",grant.branch_id)!.count,
+      fiscalPreviews:get(db,`SELECT COUNT(*) count FROM fiscal_documents f JOIN checks c ON c.id=f.check_id
+        WHERE c.branch_id=? AND f.status='preview'`,grant.branch_id)!.count}
+  }
+  if(/^(booking|contact|channel|settlement|receipt|platform|settings|team|paymentConfig|branch)/.test(action)) return managementAction(db,actor,data)
+  return staffAction(db,actor,data,demo)
 }
 
 function qrSvg(value:string) {
@@ -98,6 +136,7 @@ const asset = (path:string) => readFileSync(process.env.VERCEL ? resolve(process
 const html=asset('../public/index.html')
 const resources:Record<string,[string,string]> = {
   '/app.js':['application/javascript; charset=utf-8','../public/app.ts'],
+  '/modules.js':['application/javascript; charset=utf-8','../public/modules.ts'],
   '/style.css':['text/css; charset=utf-8','../public/style.css'],
   '/manifest.webmanifest':['application/manifest+json','../public/manifest.webmanifest'],
   '/sw.js':['application/javascript; charset=utf-8','../public/sw.js'],
@@ -105,7 +144,7 @@ const resources:Record<string,[string,string]> = {
 }
 const staticFiles=new Map(Object.entries(resources).map(([url,[mime,file]])=>{
   const data=asset(file)
-  return [url,{mime,data:url==='/app.js'?Buffer.from(stripTypeScriptTypes(data.toString('utf8'))):data}]
+  return [url,{mime,data:file.endsWith('.ts')?Buffer.from(stripTypeScriptTypes(data.toString('utf8'))):data}]
 }))
 
 export async function handle(req:IncomingMessage,res:ServerResponse,db:DatabaseSync|null,options:{demo:boolean;hosted?:boolean;origin?:string;persist?:()=>Promise<void>}) {
@@ -131,8 +170,10 @@ export async function handle(req:IncomingMessage,res:ServerResponse,db:DatabaseS
       throttle('staff:'+remote,20)
       const data=await payload(req)
       const username=String(data.username??'').slice(0,80)
-      const user=get(db,`SELECT u.*,m.branch_id,m.role FROM users u JOIN memberships m ON m.user_id=u.id
-        WHERE username=? AND (?='' OR m.branch_id=?) ORDER BY m.branch_id LIMIT 1`,username,String(data.branch??''),String(data.branch??''))
+      const user=get(db,`SELECT u.*,m.branch_id,m.role FROM users u JOIN branch_access m ON m.user_id=u.id
+        JOIN branches b ON b.id=m.branch_id JOIN organizations o ON o.id=b.org_id
+        WHERE username=? AND (?='' OR m.branch_id=?) AND b.active=1 AND o.status='active'
+        ORDER BY (m.branch_id='gulberg') DESC,m.branch_id LIMIT 1`,username,String(data.branch??''),String(data.branch??''))
       ensure(user&&verifyPassword(String(data.password??'').slice(0,200),user.password),'Username or password is incorrect.',401)
       const session=token()
       transactional(db,()=>{
@@ -148,10 +189,30 @@ export async function handle(req:IncomingMessage,res:ServerResponse,db:DatabaseS
       return await respond({ok:true})
     }
     if(pathname==='/api/state'&&method==='GET') return reply(res,state(db,staff(db,req),demo,hosted))
+    if(pathname==='/api/branch'&&method==='POST') {
+      const actor=staff(db,req)
+      const data=await payload(req)
+      const target=get(db,`SELECT b.id,b.org_id FROM branches b JOIN branches current ON current.org_id=b.org_id
+        WHERE current.id=? AND b.id=? AND b.active=1`,actor.branch,text(data.branch))
+      ensure(target&&actor.role==='owner','This branch is outside your access.',403)
+      transactional(db,()=>{
+        run(db,"INSERT INTO branch_access VALUES(?,?,'owner') ON CONFLICT(user_id,branch_id) DO NOTHING",actor.id,target.id)
+        run(db,'UPDATE staff_sessions SET branch_id=? WHERE token=?',target.id,hash(cookie(req,'qr_staff')))
+        audit(db,target.id,actor.id,'branch_switched',target.id)
+      })
+      return await respond({branch:target.id})
+    }
+    if(pathname==='/api/accounting.csv'&&method==='GET') {
+      const rows=accountingRows(db,staff(db,req))
+      const columns=['Check','Closed in Karachi','Channel','Subtotal PKR','Discount PKR','Tax PKR','Delivery PKR','Sales PKR','Cash PKR','Terminal PKR','Demo PKR','Tips PKR','Refund PKR','Refunded tips PKR']
+      const csv=[columns,...rows].map(row=>row.map(value=>'"'+String(value??'').replaceAll('"','""')+'"').join(',')).join('\r\n')
+      res.writeHead(200,{'Content-Type':'text/csv; charset=utf-8','Content-Disposition':'attachment; filename="mezlo-accounting.csv"','Cache-Control':'no-store'})
+      return res.end(csv)
+    }
     if(pathname==='/api/action'&&method==='POST') {
       const actor=staff(db,req)
       const data=await payload(req)
-      const result=withRetry(db,'staff:'+actor.branch+':'+actor.id,data.key,data,()=>staffAction(db,actor,data,demo))
+      const result=withRetry(db,'staff:'+actor.branch+':'+actor.id,data.key,data,()=>roleAction(db,actor,data,demo))
       notify(actor.branch)
       return await respond(result)
     }
@@ -172,13 +233,63 @@ export async function handle(req:IncomingMessage,res:ServerResponse,db:DatabaseS
     const qrRoute=pathname.match(/^\/api\/qr\/([\w-]+)$/)
     if(qrRoute&&method==='GET') {
       const actor=staff(db,req)
-      const table=get(db,'SELECT * FROM dining_tables WHERE id=? AND branch_id=?',qrRoute[1],actor.branch)
+      ensure(['owner','manager','server','cashier'].includes(actor.role),'Floor access is required.',403)
+      const table=get(db,'SELECT * FROM dining_tables WHERE id=? AND branch_id=? AND active=1',qrRoute[1],actor.branch)
       ensure(table,'Table not found.',404)
       const qrOrigin=url.searchParams.get('origin')||base
       const parsed=new URL(qrOrigin)
       ensure(['http:','https:'].includes(parsed.protocol)&&!parsed.username&&!parsed.password&&parsed.origin===qrOrigin&&qrOrigin.length<=180,'Enter a complete guest website origin.',400)
       res.writeHead(200,{'Content-Type':'image/svg+xml','Cache-Control':'no-store'})
       return res.end(qrSvg(parsed.origin+'/g/'+table.qr))
+    }
+    const shop=pathname.match(/^\/api\/shop\/([\w-]+)(?:\/(order|booking))?$/)
+    if(shop) {
+      const branch=publicBranch(db,shop[1])
+      if(method==='GET'&&!shop[2])return reply(res,{branch,demo,menu:menus(db,branch.id)})
+      if(method==='POST'&&shop[2]) {
+        throttle('shop:'+remote,35)
+        const data=await payload(req)
+        const result=withRetry(db,'shop:'+branch.id,data.key,data,()=>{
+          if(shop[2]==='booking')return submitBooking(db,branch.id,data,true)
+          const channel=text(data.channel)
+          ensure(branch.channels[channel]===true,'This order channel is unavailable at the branch.',403)
+          const {checkId}=startCheck(db,branch.id,null,1,channel)
+          if(channel==='delivery')run(db,'UPDATE checks SET service_fee=? WHERE id=?',branch.delivery_fee,checkId)
+          const check=get(db,'SELECT * FROM checks WHERE id=?',checkId)!
+          addOrder(db,check,data.items,channel)
+          return {grant:createFulfillment(db,branch.id,checkId,data)}
+        })
+        notify(branch.id)
+        return await respond(result)
+      }
+    }
+    const order=pathname.match(/^\/api\/order\/([\w-]+)(?:\/(action))?$/)
+    if(order) {
+      const record=get(db,`SELECT f.*,b.name,b.payment_methods,o.name organization FROM fulfillment f JOIN branches b ON b.id=f.branch_id
+        JOIN organizations o ON o.id=b.org_id WHERE f.grant=? AND b.active=1 AND o.status='active'`,order[1])
+      ensure(record,'Order not found.',404)
+      const check=get(db,'SELECT * FROM checks WHERE id=?',record.check_id)!
+      if(method==='GET'&&!order[2]) {
+        expire(db,record.branch_id)
+        return reply(res,{organization:record.organization,branch:record.name,status:record.status,channel:record.channel,
+          demo:demo&&JSON.parse(record.payment_methods).includes('demo'),bill:guestBill(db,check)})
+      }
+      if(method==='POST'&&order[2]) {
+        const data=await payload(req)
+        ensure(['reserve','demoEvent'].includes(data.action),'This order cannot be changed.',400)
+        const grant=hash('order:'+order[1])
+        const output=withRetry(db,'channel:'+check.id,data.key,data,()=>guestAction(db,check,data,demo,grant))
+        notify(record.branch_id)
+        return await respond(output)
+      }
+    }
+    const receipt=pathname.match(/^\/api\/receipt\/([\w-]+)$/)
+    if(receipt&&method==='GET') {
+      const row=get(db,`SELECT c.*,b.name branch,o.name organization,t.label table_label FROM receipt_links r JOIN checks c ON c.id=r.check_id
+        JOIN branches b ON b.id=c.branch_id JOIN organizations o ON o.id=b.org_id
+        LEFT JOIN dining_tables t ON t.id=c.table_id WHERE r.token=? AND r.revoked IS NULL AND c.status='closed'`,receipt[1])
+      ensure(row,'That receipt link is unavailable.',404)
+      return reply(res,{organization:row.organization,branch:row.branch,table:row.table_label,bill:guestBill(db,row)})
     }
     const guest=pathname.match(/^\/api\/guest\/([\w-]+)(?:\/(join|action))?$/)
     if(guest) {
@@ -188,7 +299,7 @@ export async function handle(req:IncomingMessage,res:ServerResponse,db:DatabaseS
         expire(db,branch.id)
         const joined=Boolean(authorizedGuest(db,req,check))
         return reply(res,{table:{label:table.label,zone:table.zone},branch:{name:branch.name,organization:branch.organization,requireCode:Boolean(branch.require_code)},
-          active:Boolean(check),joined,demo,menu:menus(db,branch.id),bill:joined?guestBill(db,check!):null})
+          active:Boolean(check),joined,demo:demo&&JSON.parse(branch.payment_methods).includes('demo'),menu:menus(db,branch.id),bill:joined?guestBill(db,check!):null})
       }
       if(method==='POST'&&operation==='join') {
         throttle('guest:'+remote,35)
@@ -223,7 +334,7 @@ export async function handle(req:IncomingMessage,res:ServerResponse,db:DatabaseS
       res.writeHead(200,{'Content-Type':file.mime,'Cache-Control':'no-cache'})
       return res.end(file.data)
     }
-    if(method==='GET' && (['/','/pos','/kitchen','/menu','/reports','/settings','/admin'].includes(pathname)||/^\/g\/[\w-]+$/.test(pathname))) {
+    if(method==='GET' && (pathname==='/'||/^\/(pos|kitchen|menu|reports|settings|admin|inventory|bookings|customers|channels|finance)(?:\/[\w-]+)?$/.test(pathname)||/^\/(g|shop|kiosk|order|receipt)\/[\w-]+$/.test(pathname))) {
       res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-cache'})
       return res.end(html)
     }
