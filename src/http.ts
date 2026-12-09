@@ -141,6 +141,7 @@ const resources:Record<string,[string,string]> = {
   '/manifest.webmanifest':['application/manifest+json','../public/manifest.webmanifest'],
   '/sw.js':['application/javascript; charset=utf-8','../public/sw.js'],
   '/icon.png':['image/png','../public/icon.png'],
+  '/icon-192.png':['image/png','../public/icon-192.png'],
 }
 const staticFiles=new Map(Object.entries(resources).map(([url,[mime,file]])=>{
   const data=asset(file)
@@ -271,7 +272,7 @@ export async function handle(req:IncomingMessage,res:ServerResponse,db:DatabaseS
       const check=get(db,'SELECT * FROM checks WHERE id=?',record.check_id)!
       if(method==='GET'&&!order[2]) {
         expire(db,record.branch_id)
-        return reply(res,{organization:record.organization,branch:record.name,status:record.status,channel:record.channel,
+        return reply(res,{organization:record.organization,branch:record.name,branchId:record.branch_id,status:record.status,channel:record.channel,
           demo:demo&&JSON.parse(record.payment_methods).includes('demo'),bill:guestBill(db,check)})
       }
       if(method==='POST'&&order[2]) {

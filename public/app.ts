@@ -734,8 +734,13 @@ function renderPublic(){
     const eligible=publicType==='kiosk'?(channels.kiosk?['kiosk']:[]):['pickup','delivery'].filter(x=>channels[x])
     const controls='<div class="public-controls">'+eligible.map(ch=>button(({pickup:language?'پک اپ':'Pickup',delivery:language?'ڈیلیوری':'Delivery',kiosk:language?'کاؤنٹر':'Counter pickup'} as Data)[ch],'publicChannel',publicChannel===ch?'primary':'secondary',undefined,'data-id="'+ch+'"')).join('')+
       (publicType==='shop'&&p.branch.bookings?button(language?'میز بک کریں':'Request a reservation','publicBooking','secondary','clock'):'')+'</div>'
-    const items=p.menu.filter((i:Data)=>i.published)
-    body=controls+(eligible.length?'<div class="guest-menu">'+items.map((i:Data)=>'<article class="guest-item"><div><h2>'+safe(language?i.ur:i.en)+'</h2>'+
+    const published=p.menu.filter((i:Data)=>i.published)
+    const categories=['All items',...new Set<string>(published.map((i:Data)=>i.category))]
+    const categoryLabels:Data={'All items':'تمام اشیاء',Mains:'اہم پکوان',Sides:'ساتھ کے پکوان',Drinks:'مشروبات',Desserts:'میٹھے'}
+    const categoryButtons='<nav class="module-tabs" aria-label="Menu categories">'+categories.map(c=>
+      button(language?categoryLabels[c]||c:c,'category',category===c?'primary':'secondary',undefined,'data-id="'+safe(c)+'"')).join('')+'</nav>'
+    const items=published.filter((i:Data)=>category==='All items'||i.category===category)
+    body=controls+(eligible.length?categoryButtons+'<div class="guest-menu">'+items.map((i:Data)=>'<article class="guest-item"><div><h2>'+safe(language?i.ur:i.en)+'</h2>'+
       (language?'':'<p>'+safe(i.description)+'</p>')+'<strong>'+money(i.price)+'</strong></div><button class="round-add" data-action="addItem" data-id="'+safe(i.id)+'" aria-label="'+safe('Add '+(language?i.ur:i.en))+'" '+(i.available?'':'disabled')+'>'+(i.available?icon('plus',22):safe(tr('sold')))+'</button></article>').join('')+
       '</div>':'<p class="module-empty">Ordering is unavailable right now.</p>')+
       (cart.length&&eligible.length?'<div class="guest-sticky">'+button(tr('cart')+' ('+cart.reduce((sum,l)=>sum+l.quantity,0)+')','publicCart','primary block','bag')+'</div>':'')
@@ -751,7 +756,8 @@ function renderPublic(){
       paymentRows+(bill.refunded?'<div class="data-row"><span>Principal refunded</span><strong>'+money(bill.refunded)+'</strong></div>':'')+
       (publicType==='order'&&p.status!=='cancelled'?'<div class="data-row"><strong>Balance due</strong><strong>'+money(bill.balance)+'</strong></div>':'')+
       (publicType==='order'&&p.status!=='cancelled'&&bill.balance>bill.held&&p.demo?button('Try demo payment','publicPay','primary block','cash'):'')+
-      (publicType==='receipt'||bill.paid?button('Print receipt','publicPrint','secondary block','print'):'')+'</section>'
+      (publicType==='receipt'||bill.paid?button('Print receipt','publicPrint','secondary block','print'):'')+'</section>'+
+      (publicType==='order'&&p.branchId?'<div class="public-controls"><a class="btn secondary" href="'+(p.channel==='kiosk'?'/kiosk/':'/shop/')+safe(p.branchId)+'">'+(p.channel==='kiosk'?'Start next order':'Back to restaurant menu')+'</a></div>':'')
   }
   root.innerHTML='<div class="guest-wrap">'+head+intro+(p.demo&&publicType!=='receipt'?'<div class="hosted-banner">Shared demo. Enter sample information only.</div>':'')+body+'</div>'
 }
